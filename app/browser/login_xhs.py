@@ -14,7 +14,7 @@ from app.browser.login_common import (
     _open_first_environment_check,
     _read_xhs_nickname,
 )
-from app.browser.manager import BrowserManager
+from app.browser.manager import BrowserManager, foreground_display
 from app.browser.storage_state import capture_context_storage_state
 
 
@@ -596,7 +596,9 @@ async def interactive_xhs_login(mgr: BrowserManager, identity: Identity,
     判定登录:必须同时观察到有效 web_session，以及主站 user/me 返回非游客用户身份。
     游客态 web_session 和登录弹窗 Cookie 都可能在扫码前生成或轮换，不能单独作为
     成功信号。用户中途关掉窗口则视为未登录。"""
-    ctx = await mgr.context_for(identity)
+    fg_display = foreground_display()
+    ctx = await (mgr.open_headed(identity, display=fg_display)
+                 if fg_display else mgr.context_for(identity))
     identity.login_abort_reason = ""
     identity.xhs_creator_sso_synced = False
     if force_reauth:
@@ -950,7 +952,9 @@ async def interactive_xhs_creator_login(mgr: BrowserManager, identity: Identity,
     扫码或复用主站 SSO 自动登录,落地含创作者会话的登录态。返回 (是否成功, storage_state_json, nickname)。
     支持：1) 创作者中心业务接口 200 权威确认（含主站 SSO 免扫码直入场景）；
     2) 创作者专属会话 Cookie；3) 扫码后 web_session 轮换；4) 页面已稳定进入创作后台兜底校验。"""
-    ctx = await mgr.context_for(identity)
+    fg_display = foreground_display()
+    ctx = await (mgr.open_headed(identity, display=fg_display)
+                 if fg_display else mgr.context_for(identity))
     identity.login_abort_reason = ""
     if force_reauth:
         # Only revoke creator cookies so complementing creator auth on an

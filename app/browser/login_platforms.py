@@ -22,7 +22,7 @@ from app.browser.login_common import (
     _read_ks_nickname,
     _read_nickname,
 )
-from app.browser.manager import BrowserManager
+from app.browser.manager import BrowserManager, foreground_display
 from app.browser.storage_state import capture_context_storage_state
 
 
@@ -127,7 +127,7 @@ async def interactive_login(mgr: BrowserManager, identity: Identity,
     登录态直接落盘到该 profile;同时返回 storage_state 供库内展示/兜底。
     start_url 用 creator.douyin.com 即为创作中心登录(其登录态因 .douyin.com 共享 Cookie,
     同样可用于 www 公开抓取)。"""
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         # “重新登录”必须从干净的认证态开始。持久 profile 和数据库快照里可能
         # 仍保存着已被服务端撤销的 sessionid；若不先清掉，下面仅按 Cookie 名
@@ -380,7 +380,7 @@ async def interactive_ks_login(mgr: BrowserManager, identity: Identity,
     判定登录:优先等待 www.kuaishou.com 写入有效 webday7_st/web_st；若仅出现新 passToken
     则短等主站令牌落盘后再收尾，避免过早关窗导致主站 Cookie 缺失。用户中途关窗视为未登录。
     ⚠️ 选择器/登录态 Cookie 名随快手改版可能变化,集中在 _KS_LOGIN_COOKIES。"""
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -464,7 +464,7 @@ async def interactive_ks_creator_login(mgr: BrowserManager, identity: Identity,
                                        ) -> Tuple[bool, str, str]:
     """快手「创作者服务平台」登录(cp.kuaishou.com,发布用)。扫码后落地含创作者会话的登录态。
     返回 (是否成功, storage_state_json, nickname)。登录成功标志:出现有效 cp.api_st/api_ph。"""
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -516,7 +516,7 @@ async def interactive_tiktok_login(
         mgr: BrowserManager, identity: Identity, timeout_seconds: int = 300,
         force_reauth: bool = False) -> Tuple[bool, str, str]:
     """TikTok Web visible login using the hydrated app context as authority."""
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -709,7 +709,7 @@ async def interactive_channels_login(mgr: BrowserManager, identity: Identity,
     视频号只有一套登录态(助手即创作平台),读取/发布共用,故无独立创作登录。
     昵称登录页不易读,返回空串,交由「资料刷新」用 fetch_channels_self_profile 补全。
     ⚠️ 登录判定 Cookie 名随视频号改版可能变化,集中在 _CHANNELS_LOGIN_COOKIES。"""
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -806,7 +806,7 @@ async def interactive_bilibili_login(
     判定登录：必须同时具备 `SESSDATA`、`bili_jct`、`DedeUserID` Cookie，且
     `api.bilibili.com/x/web-interface/nav` 实测返回 `code == 0` 且 `data.isLogin == true`。
     """
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -952,7 +952,7 @@ async def interactive_instagram_login(
     判定成功：同时具备 `sessionid` 与 `ds_user_id` Cookie，且当前 URL 已离开登录/挑战/2FA 页。
     随后提取保存的 `storage_state` 供移动端 `Bearer IGT:2:` 与 Web 会话双栈复用。
     """
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -1090,7 +1090,7 @@ async def interactive_twitter_login(
 
     判定成功：`x.com` / `twitter.com` 存在非空 `auth_token` Cookie，且当前页面已离开登录流与 `/account/access` 锁定页。
     """
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -1215,7 +1215,7 @@ async def interactive_facebook_login(
 
     判定成功：`.facebook.com` 存在非空数字 `c_user` 与 `xs` Cookie，且当前页面已离开登录页、2FA 页及 `/checkpoint`。
     """
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)
@@ -1343,7 +1343,7 @@ async def interactive_youtube_login(
     """
     from app.platforms.youtube.protocol import has_youtube_login_cookies
 
-    ctx = await mgr.open_headed(identity)
+    ctx = await mgr.open_headed(identity, display=foreground_display())
     if force_reauth:
         await ctx.clear_cookies()
     await _open_first_environment_check(mgr, identity, ctx)

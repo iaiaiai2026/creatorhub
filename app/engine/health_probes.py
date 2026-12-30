@@ -263,27 +263,95 @@ class HealthProbeMixin:
             log.info("账号 %s(%s) %s", aid, platform, note)
         return saved
 
-    async def _notify_account_invalid(
+    async def _sweep_account_invalid(self) -> None:
+        """轮询 DB 中全部 invalid 账号：任一写入点失效都能补发通知；
+        有即将到点的预约发布任务时自动重登开窗（按 login_revision 去重）。"""
+        now_utc = datetime.utcnow()
+        with get_session() as session:
+            rows = [(a.id, a.platform, a.nickname, a.status,
+                     a.login_revision, a.invalid_notified_revision)
+                    for a in session.exec(select(DouyinAccount)).all()]
+        notify_flag = getattr(self.cfg.engine, "keepalive_notify_on_invalid", True)
+        for aid, platform, nickname, status, revision, notified in rows:
+            if status == "invalid":
+                if await self._auto_relogin_for_invalid(aid, platform, nickname, now_utc):
+                    continue
+                if notify_flag and notified < revision:
+                    label = _PLATFORM_LABELS.get(platform, platform)
+                    name = nickname or f"账号{aid}"
+                    try:
+                        await broadcast_notification(
+                            "account_invalid",
+                            f"⚠️ 账号登录态已失效（{label}）",
+                            f"{label}账号「{name}」(#{aid}) 检测到登录态已失效，"
+                            f"相关自动任务已暂停，请尽快在账号管理中重新登录。",
+                            level="error", platform=platform)
+                    except Exception:
+                        pass
+                    with get_session() as session:
+                        acc = session.get(DouyinAccount, aid)
+                        if acc:
+                            acc.invalid_notified_revision = revision
+                            session.add(acc)
+                            session.commit()
+            elif notified >= 0:
+                with get_session() as session:
+                    acc = session.get(DouyinAccount, aid)
+                    if acc and acc.invalid_notified_revision >= 0:
+                        acc.invalid_notified_revision = -1
+                        session.add(acc)
+                        session.commit()
+
+    async def _auto_relogin_for_invalid(
         self,
         aid: int,
         platform: str,
         nickname: str,
-        err: object,
-    ) -> None:
-        """账号从有效变为失效时，向已启用的通知渠道推送掉线提醒。"""
-        if not getattr(self.cfg.engine, "keepalive_notify_on_invalid", True):
-            return
-        try:
-            label = _PLATFORM_LABELS.get(platform, platform)
+        now_utc: datetime,
+    ) -> bool:
+        """invalid 账号若存在近期预约的 pending 发布任务，自动开重登窗口。
+        同账号 30 分钟内不重复开窗；成功开窗返回 True。"""
+        cache = getattr(self, "_auto_relogin_last", None)
+        if cache is None:
+            cache = self._auto_relogin_last = {}
+        last = cache.get(aid)
+        if last is not None and (now_utc - last).total_seconds() < 1800:
+            return False
+        with get_session() as session:
+            tasks = session.exec(
+                select(PublishTask)
+                .where(PublishTask.account_id == aid,
+                       PublishTask.status == "pending")
+            ).all()
+            upcoming = [t for t in tasks
+                        if t.scheduled_at is None
+                        or t.scheduled_at <= now_utc + timedelta(minutes=60)]
+            if not upcoming:
+                return False
             name = nickname or f"账号{aid}"
-            title = f"⚠️ 账号登录态已失效（{label}）"
-            body = (
-                f"{label}账号「{name}」(#{aid}) 检测到登录态已失效，"
-                f"相关自动任务已暂停，请尽快在账号管理中重新登录。"
-            )
-            await broadcast_notification("account_invalid", title, body, level="error")
+            sched = min((t.scheduled_at for t in upcoming
+                         if t.scheduled_at is not None), default=None)
+        label = _PLATFORM_LABELS.get(platform, platform)
+        try:
+            from app.services import login_flows as login_flows_service
+            await login_flows_service.start_account_relogin(aid)
+        except Exception as exc:  # 409 复用已有窗口 / 503 浏览器忙，本轮跳过
+            log.debug("账号 %s(%s) 自动重登跳过：%s", aid, platform, exc)
+            return False
+        cache[aid] = now_utc
+        sched_txt = (f"（任务预约 {sched.astimezone().strftime('%m-%d %H:%M')}）"
+                     if sched else "（任务未预约，随时发布）")
+        try:
+            await broadcast_notification(
+                "account_invalid",
+                f"📲 {label}账号待扫码重登",
+                f"{label}账号「{name}」(#{aid}) 登录态失效，且有预约发布任务{sched_txt}，"
+                f"已自动打开扫码窗口。请连接 VNC（127.0.0.1:5900）查看扫码并确认。",
+                level="warning", platform=platform)
         except Exception:
             pass
+        log.info("账号 %s(%s) 失效且有预约任务，已自动开重登窗口", aid, platform)
+        return True
 
     async def _probe_account_health(
         self,
@@ -1115,7 +1183,6 @@ class HealthProbeMixin:
             return {"ok": False, "error": str(exc)}
 
         got_profile = False
-        became_invalid = False
         acc_nickname = ""
         final_note = ""
         with get_session() as session:
@@ -1129,7 +1196,6 @@ class HealthProbeMixin:
                     account.xhs_read_expired = not web_ok
                 if creator_ok is not None:
                     account.xhs_creator_expired = not creator_ok
-            was_active = was_active_before or (account.status == "active")
             now_utc = datetime.utcnow()
             if u:
                 if platform == "xhs":
@@ -1307,7 +1373,6 @@ class HealthProbeMixin:
                 account.status = "invalid"
                 final_note = "登录态已失效，请重新登录"
                 account.keepalive_note = final_note
-                became_invalid = was_active
                 log.warning("账号 %s(%s)登录态失效", aid, account.nickname)
             elif err:
                 err_text = str(err).strip()
@@ -1320,9 +1385,6 @@ class HealthProbeMixin:
             risk_state = session.get(AccountRiskState, aid)
             recovered = bool(was_recovering and risk_state
                              and risk_state.risk_level == 0)
-
-        if became_invalid:
-            await self._notify_account_invalid(aid, platform, acc_nickname, err)
 
         if got_profile and acc_avatar:
             thumb_cache.schedule_thumb_prewarm([acc_avatar], platform=platform, proxy=proxy)
@@ -1743,10 +1805,13 @@ class HealthProbeMixin:
                     if a.status != "invalid" and (a.storage_state or a.creator_storage_state)]
         for aid, platform, uid, identity in accs:
             if await has_active_open_browser(aid) or self.browser.lock_for(f"acc:{aid}").locked():
+                log.info("作品健康:跳过账号 %s (%s)(浏览器/锁占用)", aid, platform)
                 continue
             decision = self.risk.preflight(aid, OperationKind.READ_HEAVY)
             if not decision.allowed:
+                log.info("作品健康:跳过账号 %s (%s)(风控 preflight 拒绝)", aid, platform)
                 continue
+            log.info("作品健康:开始账号 %s (%s)", aid, platform)
             tk_author_stats: dict = {}
             try:
                 async with self._operation_guard(aid, OperationKind.READ_HEAVY, skip_busy=True):
@@ -1818,11 +1883,13 @@ class HealthProbeMixin:
                     else:
                         self.risk.record_success(aid, OperationKind.READ_HEAVY)
             except _AccountCheckBusy:
+                log.info("作品健康:账号 %s (%s) 忙,跳过", aid, platform)
                 continue
             except Exception as e:
                 self.risk.record_failure(aid, OperationKind.READ_HEAVY, e)
                 log.warning("作品健康:账号 %s 抓取失败 %s", aid, e)
                 continue
+            log.info("作品健康:账号 %s (%s) 抓取完成 items=%s err=%s", aid, platform, len(items), (err or "")[:100])
             if platform == "tiktok" and tk_author_stats.get("has_stats"):
                 try:
                     with get_session() as s:
@@ -1859,15 +1926,24 @@ class HealthProbeMixin:
         # 平台(web 抖音等)误报。
         play_reliable = any((w.get("play_count") or 0) > 0 for w in items)
         alerts = []
+        # 平台返回的项可能带模型外键(如 B站 aid)，setattr/构造前按字段过滤，避免整轮评估报错。
+        work_fields = set(getattr(AccountWork, "model_fields", None)
+                          or getattr(AccountWork, "__fields__", {}))
         with get_session() as s:
             acc = s.get(DouyinAccount, account_id)
             nick = (acc.nickname if acc else "") or f"账号{account_id}"
             for w in items:
+                w = {k: v for k, v in w.items() if k in work_fields}
                 rec = s.exec(select(AccountWork).where(
                     AccountWork.account_id == account_id,
                     AccountWork.item_id == w["item_id"])).first()
                 if rec:
                     for k, v in w.items():
+                        # 频道卡片对新视频常不带发布时间/播放量(0),不冲掉已补齐的值
+                        if (k in ("create_time", "play_count", "like_count",
+                                  "comment_count", "collect_count", "share_count")
+                                and not v and getattr(rec, k, 0)):
+                            continue
                         setattr(rec, k, v)
                     rec.fetched_at = now
                 else:
@@ -1904,7 +1980,8 @@ class HealthProbeMixin:
         if alerts:
             try:
                 for title, body in alerts:
-                    await broadcast_notification("work_health", title, body, level="warn")
+                    await broadcast_notification("work_health", title, body,
+                                                 level="warn", platform=platform)
                     log.info("作品健康告警: %s | %s", title, body)
             except Exception:
                 pass

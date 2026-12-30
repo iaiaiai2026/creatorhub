@@ -88,6 +88,7 @@ class DouyinAccount(SQLModel, table=True):
     creator_storage_state: str = ""  # 创作中心登录态(用于自有账号评论模式)
     status: str = "active"         # active | invalid
     login_revision: int = 0        # 人工重登、替换或合并账号时递增，后台保活不更改
+    invalid_notified_revision: int = -1  # 失效通知去重：已通知过的 login_revision；恢复 active 或重登开窗时重置
     # 小红书两端可能独立过期。保留原快照供重新校验，未知/网络错误不算失效。
     xhs_read_expired: bool = False
     xhs_creator_expired: bool = False
@@ -793,6 +794,29 @@ class DanmakuRecord(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
+class DanmakuTask(SQLModel, table=True):
+    """一条待发/已发的弹幕。整批共享 batch_id,便于追溯谁在哪个视频下发了什么。
+
+    与 DanmakuRecord 的区别:Record 是**抓到**的弹幕(含他人),Task 是**自己要发**的。
+    """
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="douyin", index=True)
+    batch_id: str = Field(default="", index=True)
+    account_id: Optional[int] = Field(default=None, index=True)
+    aweme_id: str = Field(default="", index=True)
+    work_desc: str = ""                 # 作品标题快照,作品删除后仍可辨认
+    text: str = ""
+    # 发送计划:视频内时间点 + 真实发送时间
+    video_time_ms: int = 0
+    scheduled_at: Optional[datetime] = None
+    source: str = "manual"              # ai | template | manual
+    status: str = "draft"               # draft|pending|doing|done|failed|canceled
+    danmaku_id: str = ""
+    error: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    done_at: Optional[datetime] = None
+
+
 class CommentRule(SQLModel, table=True):
     """自动评论规则(循环配置)。引擎按 interval 生成一批 CommentTask。
     auto_reply  = 回复「自己作品」收到的评论(内容目标较温和,但仍属于高敏感写操作)。
@@ -896,6 +920,8 @@ class AccountWork(SQLModel, table=True):
     # ── 作品健康监控去重标记:同一异常只推一次 ──
     zero_play_alerted: bool = False    # 已就「发布满 N 小时仍 0 播」推过预警
     status_alerted: str = ""           # 已就此状态(如「违规/已删除」)推过预警(存已告警的状态文案)
+    # ── 自动补弹幕标记:已为这条作品补发过一批 AI 弹幕(避免每日任务重复补)──
+    auto_danmaku_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 

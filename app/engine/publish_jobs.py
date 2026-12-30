@@ -13,6 +13,7 @@ import inspect
 
 from app.account_lifecycle import AccountUnavailableError
 from app.db import get_session
+from app.engine.ai_fix import dispatch_ai_fix, is_login_error
 from app.engine.monitor_helpers import (
     _AccountCheckBusy,
     _WRITE_SUBMIT_PREFIX,
@@ -967,12 +968,14 @@ class PublishJobMixin:
                 if is_platform_draft:
                     body_text = "\n".join(summary_lines) or "已保存一条作品到平台草稿箱"
                     await broadcast_notification(
-                        "publish_ok", f"{pname}已存平台草稿", body_text, level="success", url=url or ""
+                        "publish_ok", f"{pname}已存平台草稿", body_text,
+                        level="success", url=url or "", platform=platform,
                     )
                 else:
                     body_text = "\n".join(summary_lines) or "已发布一条作品"
                     await broadcast_notification(
-                        "publish_ok", f"{pname}发布成功", body_text, level="success", url=url or ""
+                        "publish_ok", f"{pname}发布成功", body_text,
+                        level="success", url=url or "", platform=platform,
                     )
             except Exception:
                 pass
@@ -994,7 +997,18 @@ class PublishJobMixin:
                     alert_title,
                     "\n".join(lines),
                     level="warn" if uncertain else "error",
+                    platform=platform,
                 )
             except Exception:
                 pass
+        if final_hub_status == "failed" and not is_login_error(err):
+            # 系统性失败 → 派给 cc-haha 自动修复；登录/扫码类留给人
+            dispatch_ai_fix(
+                task_id=task_id,
+                platform=platform,
+                account_id=account_id,
+                title=task_title,
+                error=err,
+                stage=fail_stage,
+            )
         return {"ok": ok, "url": url, "error": err}

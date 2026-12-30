@@ -346,6 +346,7 @@ class BilibiliClient:
         url: str,
         form_data: Mapping[str, Any],
         *,
+        params: Optional[Mapping[str, Any]] = None,
         referer: str = "https://www.bilibili.com/",
         origin: str = "https://www.bilibili.com",
         on_submit: Optional[Callable[[], object]] = None,
@@ -360,6 +361,7 @@ class BilibiliClient:
             resp = await self._request(
                 "POST",
                 url,
+                params=dict(params) if params else None,
                 data=encoded,
                 referer=referer,
                 origin=origin,
@@ -1456,6 +1458,71 @@ class BilibiliClient:
             "rpid": str(data.get("rpid_str") or data.get("rpid") or ""),
             "work_id": canonical_id,
         }
+
+    async def post_danmaku(
+        self,
+        aid: int,
+        cid: int,
+        text: str,
+        *,
+        progress_ms: int = 0,
+        mode: int = 1,
+        referer: str = "https://www.bilibili.com/",
+        on_submit: Optional[Callable[[], object]] = None,
+    ) -> Tuple[bool, str, str]:
+        """发弹幕。mode: 1=滚动 4=底部 5=顶部。返回 (ok, dmid, error)。
+
+        需要 buvid + csrf。注意两个实测要点(2026-11):
+        1. **body 的 oid 必须传 cid,不是 aid**(aid 单独放在 aid 字段)。
+           传 aid 时服务端仍返回 code:0,但 dmid=0 且 visible=false——
+           也就是静默丢弃,HTTP 200 根本不能当作成功。
+        2. query 必须带 dm_img_list / dm_img_str / dm_cover_img_str /
+           dm_img_inter 这几个"浏览器环境"字段,缺了同样静默丢弃。
+        所以这里只认 data 里 dmid>0 且 visible=true 为成功。
+        """
+        text = str(text or "").strip()
+        if not text:
+            return False, "", "弹幕内容不能为空"
+        if not self.csrf:
+            return False, "", "logged_out:缺少 bili_jct Cookie，请重新登录"
+        await self.ensure_buvid()
+        params = {
+            "web_location": 1315873,
+            "csrf": self.csrf,
+            "dm_img_list": "[]",
+            "dm_img_str": (
+                "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ"),
+            "dm_cover_img_str": (
+                "QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgNjMwICgweDAw"
+                "MDAzRTlCKSBEaXJlY3QzRDExIHZzXzVfMCBwc181XzApLCBvciBzaW1pbGFy"),
+            "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+        }
+        form = {
+            "color": 16777215, "fontsize": 25, "pool": 0,
+            "mode": int(mode), "type": 1,
+            "oid": cid, "msg": text,          # ← cid,不是 aid
+            "aid": aid, "progress": int(progress_ms),
+            "rnd": int(time.time() * 1000) % 1000000000,
+            "plat": 1, "checkbox_type": 0,
+            "gaiasource": "main_web",
+        }
+        payload, err = await self._post_write_form(
+            f"{API_BASE}/x/v2/dm/post",
+            form,
+            params=params,
+            referer=referer,
+            on_submit=on_submit,
+        )
+        if err or not payload:
+            return False, "", err or self.last_error or "danmaku_failed"
+        d = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        dmid_num = int(d.get("dmid") or 0)
+        # code:0 不代表发出去了——dmid=0/visible=false 是静默丢弃
+        if not dmid_num or not d.get("visible"):
+            return False, "", (
+                "服务器静默丢弃(dmid=0, visible=false):"
+                "通常是弹幕内容被审核拦下、或进度点/权限不允许")
+        return True, str(dmid_num), ""
 
     async def like_comment(
         self,

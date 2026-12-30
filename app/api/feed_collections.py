@@ -185,11 +185,18 @@ def _task_dict(
     cooldown_until = None
     manual_review = False
     account_risk_reason = ""
+    saved_verify_url = ""
     if risk_state is not None:
         if risk_state.cooldown_until and risk_state.cooldown_until > now:
             cooldown_until = risk_state.cooldown_until
         manual_review = bool(risk_state.manual_review_required)
         account_risk_reason = str(getattr(risk_state, "last_risk_reason", "") or "").strip()
+        if manual_review or cooldown_until:
+            from app.risk import sanitize_verification_url
+            saved_verify_url = sanitize_verification_url(
+                task.platform,
+                str(getattr(risk_state, "verification_url", "") or ""),
+            )
     return {
         "id": task.id,
         "platform": task.platform,
@@ -231,7 +238,7 @@ def _task_dict(
         "next_allowed_at": utc_iso(task.next_allowed_at or cooldown_until),
         "manual_review_required": manual_review,
         "account_risk_reason": account_risk_reason,
-        "verify_url": spec.get("verify_url", ""),
+        "verify_url": saved_verify_url or spec.get("verify_url", ""),
         "risk_level": spec.get("risk_level", "medium"),
         "risk_label": spec.get("risk_label", ""),
         "transport_label": spec.get("transport_label", ""),
@@ -1169,7 +1176,7 @@ async def feed_work_local_media(work_id: int, media_index: int):
 
 @router.post("/api/feed-works/{work_id}/reveal")
 async def reveal_feed_work(work_id: int, request: Request):
-    share_downloads_service._require_local_client(request)
+    share_downloads_service._require_local_action(request)
     with get_session() as s:
         row = s.get(FeedWork, work_id)
         if not row or not row.local_path:
@@ -1177,7 +1184,7 @@ async def reveal_feed_work(work_id: int, request: Request):
         target = Path(row.local_path)
     if not target.exists():
         raise HTTPException(404, "本地文件已不存在")
-    await asyncio.to_thread(share_downloads_service._open_in_file_manager, target)
+    await asyncio.to_thread(contents_service._reveal_in_file_manager, target)
     return {"ok": True}
 
 

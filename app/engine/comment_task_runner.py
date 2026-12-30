@@ -407,6 +407,7 @@ class CommentTaskRunnerMixin:
                         ok, err = await post_comment_browser(
                             self.browser, identity, aweme_id, content,
                             reply_to_text=target_text if target_cid else "",
+                            reply_to_nick=target_nick if target_cid else "",
                             require_reply=bool(target_cid),
                             headed=(True if native_mode
                                     else self.cfg.engine.comment_browser_headed))
@@ -417,6 +418,7 @@ class CommentTaskRunnerMixin:
                 ok, err = await post_comment_browser(
                     self.browser, identity, aweme_id, content,
                     reply_to_text=target_text if target_cid else "",
+                    reply_to_nick=target_nick if target_cid else "",
                     require_reply=bool(target_cid),
                     headed=(True if native_mode
                             else self.cfg.engine.comment_browser_headed))

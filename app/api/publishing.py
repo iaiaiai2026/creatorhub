@@ -424,6 +424,8 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
 
     channels_opts = {}
     if pf == "shipinhao":
+        if title and 0 < len(title) < 6:
+            issue("文案", f"视频号短标题至少6个字，「{title}」仅{len(title)}字，发布时自动补「！」", warn=True)
         channels_opts, err = validate_channels_options(
             body.channels_options, media_type=body.media_type, allow_incomplete_for_draft=draft,
         )

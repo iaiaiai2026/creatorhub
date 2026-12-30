@@ -79,6 +79,7 @@ const groupSpecs = {
   monitors: [["targets", "监控目标"], ["records", "作品记录"]],
   comments: [["targets", "监控目标"], ["records", "评论记录"]],
   danmaku: [["targets", "监控目标"], ["records", "弹幕记录"]],
+  "danmaku-auto": [["workspace", "草稿与发送", ["douyin", "bilibili"]], ["history", "发送历史", ["douyin", "bilibili"]]],
   autocomment: [["rules", "评论规则"], ["tasks", "任务与审核"]],
   publish: [["editor", "单号精细发布", null, true], ["matrix", "矩阵多号群发", null, false, "同平台多号群发"], ["records", "发布记录"], ["published", "已发布作品", ["xhs", "rednote"], true]],
   notifications: [["channels", "通知渠道"], ["history", "推送记录"], ["webhooks", "Webhook 订阅"]],

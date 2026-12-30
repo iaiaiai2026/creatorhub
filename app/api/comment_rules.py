@@ -244,11 +244,19 @@ async def _resolve_rule_target(
                 if not sec_uid:
                     raise HTTPException(400, "无法解析 Facebook 目标(主页/公共主页/群组链接、用户名或数字 ID)")
             elif platform == "youtube":
-                if looks_like_youtube_video(target):
+                if not (target or "").strip():
+                    # 目标留空 = 在自己频道下评论：回退到账号自身频道
+                    with get_session() as s:
+                        acc = s.get(DouyinAccount, account_id) if account_id else None
+                    sec_uid = str((acc.sec_uid if acc else "") or (acc.uid if acc else "") or "").strip()
+                    if not sec_uid:
+                        raise HTTPException(400, "请填写 YouTube 频道目标（/@handle 或 /channel/UC...），或给账号绑定频道后留空以使用自己的频道")
+                elif looks_like_youtube_video(target):
                     raise HTTPException(400, "创作者模式请填写 YouTube 频道主页链接（/@handle 或 /channel/UC...），不要填写单条视频链接")
-                sec_uid, _yt_ch_url = resolve_youtube_channel_target(target)
-                if not sec_uid:
-                    raise HTTPException(400, "无法解析 YouTube 频道目标（支持 youtube.com/@handle、/channel/UC... 或 @handle）")
+                else:
+                    sec_uid, _yt_ch_url = resolve_youtube_channel_target(target)
+                    if not sec_uid:
+                        raise HTTPException(400, "无法解析 YouTube 频道目标（支持 youtube.com/@handle、/channel/UC... 或 @handle）")
             else:
                 sec_uid = await metadata_service._call_resolver(
                     resolve_sec_uid, target, app_runtime.cfg.engine.user_agent, proxy=eff_proxy

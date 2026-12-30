@@ -195,7 +195,10 @@ async def fetch_youtube_self_profile(
             await human_wait(page, 800)
 
         if not logged:
-            return None, "logged_out:未检测到 YouTube 已登录头像按钮(#avatar-btn)"
+            # 既无头像也无登录按钮：多半是代理慢/页面没加载完，而非登录态真死。
+            # 故意不带 logged_out 字样，避免被 classify 成 AUTH 而误判失效；
+            # 走 keepalive 失败退避，下轮重试（真死了会由 API 401 或登录页跳转抓到）。
+            return None, "probe_inconclusive:首页未加载出头像或登录按钮，本轮不判失效"
 
         profile: Dict[str, Any] = {}
         # 1) 点击头像打开菜单读取 #account-name / #channel-handle / #channel-container a / #avatar img

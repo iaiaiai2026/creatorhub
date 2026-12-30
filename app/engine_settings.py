@@ -83,6 +83,11 @@ class EngineSettingsPatch(BaseModel):
     work_health_zero_play_hours: float | None = Field(None, ge=1, le=168)
     work_health_recent_days: int | None = Field(None, ge=1, le=90)
     work_health_stat_snapshots: bool | None = None
+    auto_danmaku_enabled: bool | None = None
+    auto_danmaku_interval_seconds: int | None = Field(None, ge=300, le=86400)
+    auto_danmaku_min_count: int | None = Field(None, ge=0, le=100)
+    auto_danmaku_batch_min: int | None = Field(None, ge=1, le=50)
+    auto_danmaku_batch_max: int | None = Field(None, ge=1, le=50)
 
     # Additional hot-reloadable values from config.yaml.  Paths, credentials,
     # browser executable selection and other restart-only fields intentionally

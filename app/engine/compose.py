@@ -282,8 +282,28 @@ def _client_kwargs(ai: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
+# 值得换兜底渠道重试一次的错误类别:连不上/超时(network)、限流冷却(quota)、
+# 上游 5xx(upstream)、路径协议不对(protocol)。鉴权/配置/空返回重试无意义。
+_FALLBACK_RETRY_CATEGORIES = frozenset({"network", "quota", "upstream", "protocol"})
+
+
 async def generate(ctx: dict[str, Any], ai: dict[str, Any]) -> str:
-    """调用大模型 API 生成一条评论文案。支持 OpenAI Compatible / Responses / Anthropic。"""
+    """调用大模型 API 生成一条文案;主渠道失败时自动用兜底渠道重试一次。
+
+    兜底渠道来自 resolve_runtime_ai 附带的 ai["fallback"](agent.fallback_channel_id)。
+    """
+    try:
+        return await _generate_once(ctx, ai)
+    except AiGenerateError as exc:
+        fb = ai.get("fallback")
+        if fb and exc.category in _FALLBACK_RETRY_CATEGORIES:
+            merged = {**ai, **fb}
+            return await _generate_once(ctx, merged)
+        raise
+
+
+async def _generate_once(ctx: dict[str, Any], ai: dict[str, Any]) -> str:
+    """单次调用。支持 OpenAI Compatible / Responses / Anthropic。"""
     provider = str(ai.get("provider") or "openai_compatible").strip().lower()
     if provider not in {"openai_compatible", "openai_responses", "anthropic"}:
         provider = "openai_compatible"
@@ -397,3 +417,14 @@ async def generate(ctx: dict[str, Any], ai: dict[str, Any]) -> str:
                                   category="empty", fatal=False)
         raise AiGenerateError("AI 返回空文案", category="empty", fatal=False)
     return text
+
+
+# AI 不可用时的弹幕兜底文案池(手动批生成与每日自动补弹幕共用)。
+_FALLBACK_DANMAKU = (
+    "这段真好", "画面很舒服", "太有感觉了", "看了好几遍",
+    "这个转场绝了", "配乐也好听", "细节很到位", "期待下一期",
+)
+
+
+def fallback_danmaku(idx: int) -> str:
+    return _FALLBACK_DANMAKU[idx % len(_FALLBACK_DANMAKU)]

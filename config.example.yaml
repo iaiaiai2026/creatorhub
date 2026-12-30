@@ -78,6 +78,14 @@ engine:
   douyin_keyword_gap_seconds: 8    # 同一任务内相邻抖音关键词的停顿秒数
   download_timeout_seconds: 120
   publish_upload_timeout_seconds: 900  # 大视频发布上传与转码等待上限(秒，120-3600)；进度推进时自动续期，停滞自动超时
+  # ── 发布失败自动派修（app/engine/ai_fix.py）：私人参数全部走这里，不随代码入库 ──
+  # ai_fix_claude_bin: ""            # claude CLI 路径；空=走 PATH 上的 claude
+  # ai_fix_feishu_send: ""          # 修复简报飞书发送脚本路径；空=简报只写输出不发群
+  # ai_fix_feishu_chat_id: ""       # 飞书群 chat_id；与上行同空才生效
+  # ai_fix_gateway_db: ""           # cc-switch DB 路径；空=跳过日志探测直接用回退模型
+  # ai_fix_fallback_model: ""       # 网关报 unknown provider 时的回退模型；空=内置默认
+  # ai_fix_fallback_base_url: ""    # 回退直连 base URL(如本机 oMLX)；空=不启用回退直连
+  # ai_fix_fallback_token: ""       # 回退直连 auth token
   media_dir: ./data/media         # 下载文件落地目录
   user_agent: >-
     Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36

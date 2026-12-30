@@ -246,6 +246,207 @@ async def _dismiss_guides(page) -> None:
         break
 
 
+_QR_MODAL_KW = ("扫码验证", "打开快手APP", "扫一扫")
+_QR_MODAL_CLOSE_SEL = (
+    ".ant-modal-close",
+    '[aria-label="Close"]',
+    '[aria-label*="关闭"]',
+    'div[class*="close"]',
+)
+
+
+# 穿透 shadow DOM 找弹窗 ×:取「扫码验证」文本节点 → 向上找弹窗容器(宽 >260px
+# 且含右上角空白区的祖先) → 点容器右上角内侧的候选元素(优先 cursor:pointer)。
+_JS_CLOSE_QR_MODAL = r"""() => {
+    const walk = (root, acc) => {
+        for (const el of root.querySelectorAll('*')) {
+            acc.push(el);
+            if (el.shadowRoot) walk(el.shadowRoot, acc);
+        }
+        return acc;
+    };
+    const all = walk(document, []);
+    let title = null;
+    for (const el of all) {
+        if (!(el.textContent || '').includes('扫码验证')) continue;
+        if (!el.children.length || !title) title = el;
+    }
+    if (!title) return 'no-title';
+    // 弹窗容器:标题的任何祖先,宽度接近弹窗(~320px)且顶边在标题之上
+    let container = null;
+    for (const el of all) {
+        let p = el.parentElement, hit = false;
+        while (p) { if (p === title) { hit = true; break; } p = p.parentElement; }
+        if (!hit) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 200 || r.width > 520) continue;
+        if (el.getBoundingClientRect().top >= title.getBoundingClientRect().top - 8) continue;
+        if (!container || r.width * r.height < container.w * container.h) {
+            container = { el, w: r.width, h: r.height,
+                          right: r.right, top: r.top };
+        }
+    }
+    if (!container) {
+        const tr = title.getBoundingClientRect();
+        container = { el: title.parentElement,
+                      right: tr.right, top: tr.top };
+    }
+    const px = container.right - 22, py = container.top + 22;
+    let best = null, bestScore = Infinity;
+    for (const el of all) {
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+        const d = Math.hypot(cx - px, cy - py);
+        if (d > 60) continue;
+        let score = d;
+        const cs = getComputedStyle(el);
+        if (cs.cursor === 'pointer') score -= 30;
+        if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') score -= 20;
+        if (el.tagName === 'SVG' || el.tagName === 'PATH' || el.tagName === 'I') score -= 10;
+        if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (!best) return 'no-x';
+    best.click();
+    for (const type of ['pointerdown', 'mousedown', 'pointerup',
+                        'mouseup', 'click']) {
+        try {
+            best.dispatchEvent(new MouseEvent(type,
+                { bubbles: true, cancelable: true }));
+        } catch (e) { /* MouseEvent 缺 constructor 时忽略 */ }
+    }
+    const tr = title.getBoundingClientRect();
+    return 'clicked:' + best.tagName
+         + ' cls=' + String(best.className || '').slice(0, 36)
+         + ' @' + Math.round(cx) + ',' + Math.round(cy)
+         + ' title@' + Math.round(tr.x) + ',' + Math.round(tr.y);
+}"""
+
+
+async def _qr_modal_target(page):
+    """返回含「扫码验证」弹窗的 frame（主文档或子 frame）；没有则 None。"""
+    for target in (page, *page.frames):
+        try:
+            loc = target.get_by_text("扫码验证", exact=False)
+            if await loc.count() and await loc.first.is_visible():
+                return target
+        except Exception:
+            continue
+    return None
+
+
+async def _clear_verify_modal(page, *, wait_scan_seconds: float = 150.0,
+                              force_close: bool = False, on_stage=None) -> bool:
+    """关掉快手风控的「扫码验证」弹窗：先等它自行消失（人可扫码），再点 ×。
+
+    弹窗可能渲染在主文档或子 frame；返回弹窗是否已消失。
+    """
+    target = await _qr_modal_target(page)
+    if target is None:
+        return True
+    if not force_close:
+        await _notify_stage(
+            on_stage,
+            "快手弹出扫码验证弹窗，请用快手 APP 扫码（最多等 150 秒）…",
+        )
+        deadline = asyncio.get_running_loop().time() + wait_scan_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            if await _qr_modal_target(page) is None:
+                return True
+            await human_wait(page, 1000)
+        target = await _qr_modal_target(page)
+        if target is None:
+            return True
+    # 点弹窗右上角 ×；各 frame 轮一遍，最后按弹窗坐标点右上角兜底。
+    for sel in _QR_MODAL_CLOSE_SEL:
+        try:
+            loc = target.locator(sel)
+            if await loc.count() and await loc.first.is_visible():
+                await DEFAULT_HUMAN_ENGINE.click_locator(loc.first, page=page, timeout=3000)
+                await human_wait(page, 600)
+                if await _qr_modal_target(page) is None:
+                    return True
+        except Exception:
+            continue
+    try:
+        box = await target.locator(".ant-modal, [role=\"dialog\"]").first.bounding_box()
+        if box and box["width"] > 0:
+            await page.mouse.click(box["x"] + box["width"] - 14, box["y"] + 14)
+            await human_wait(page, 600)
+            if await _qr_modal_target(page) is None:
+                return True
+    except Exception:
+        pass
+    # 该弹窗渲染在 shadow DOM 里且 × 无 close 类名,上面的选择器都够不着;
+    # 用 JS 穿透 shadow root:找「扫码验证」标题 → 上溯弹窗容器 → 点右上角角内元素。
+    # 弹窗标题可能渲染在 passport 子 frame 而 × 挂在父文档(或反之)——
+    # 逐个 target(主文档+全部子 frame)都跑一遍,任一关掉弹窗即成功。
+    for target in (page, *page.frames):
+        try:
+            js_result = await target.evaluate(_JS_CLOSE_QR_MODAL)
+            _log(f"扫码弹窗 JS 关闭: {js_result!r} frame={getattr(target,'url','')[:60]}")
+            await human_wait(page, 600)
+            if await _qr_modal_target(page) is None:
+                return True
+        except Exception as exc:
+            _log(f"扫码弹窗 JS 关闭异常: {exc!r}")
+    # 弹窗卡片整体渲染为 passport iframe:× 无论挂在父文档还是 iframe 自身容器里,
+    # 都落在 iframe 右上角内侧 —— 逐个 iframe 元素按坐标点其右上角兜底。
+    for frame in page.frames:
+        try:
+            locs = frame.locator("iframe")
+            for index in range(min(await locs.count(), 4)):
+                cand = locs.nth(index)
+                if not await cand.is_visible():
+                    continue
+                box = await cand.bounding_box()
+                if not box or box["width"] <= 0:
+                    continue
+                _log(f"扫码弹窗 iframe 坐标点击: frame={frame.url[:40]} "
+                     f"box={box['x']:.0f},{box['y']:.0f} {box['width']:.0f}x{box['height']:.0f}")
+                await page.mouse.click(box["x"] + box["width"] - 14,
+                                       box["y"] + 14)
+                await human_wait(page, 600)
+                if await _qr_modal_target(page) is None:
+                    return True
+        except Exception:
+            continue
+    try:
+        await page.keyboard.press("Escape")
+        await human_wait(page, 600)
+        if await _qr_modal_target(page) is None:
+            return True
+    except Exception:
+        pass
+    # 弹窗二维码渲染在 passport 子 frame，但 × 与遮罩常挂在父文档的弹窗容器上，
+    # 子 frame 内的选择器/JS 都够不着（表现为 JS 返回 'no-x'）。退到父文档再试：
+    # 逐个点可见的 × 类控件，仍不关就点弹窗外侧遮罩（ant-modal 默认点遮罩关闭）。
+    for sel in ('.ant-modal-close', '[aria-label*="关闭"]', '[aria-label*="Close"]'):
+        try:
+            loc = page.locator(sel)
+            for index in range(min(await loc.count(), 4)):
+                cand = loc.nth(index)
+                if not await cand.is_visible():
+                    continue
+                await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=2000)
+                await human_wait(page, 500)
+                if await _qr_modal_target(page) is None:
+                    return True
+        except Exception:
+            continue
+    try:
+        size = getattr(page, "viewport_size", None) or {"width": 1280, "height": 800}
+        await page.mouse.click(size["width"] * 0.15, size["height"] * 0.5)
+        await human_wait(page, 600)
+        if await _qr_modal_target(page) is None:
+            return True
+    except Exception:
+        pass
+    closed = await _qr_modal_target(page) is None
+    _log(f"扫码弹窗最终状态 closed={closed}")
+    return closed
+
+
 async def _upload_error_message(page) -> str:
     """读取页面或预览区上传失败提示文案。"""
     for sel in _UPLOAD_ERR_SEL:
@@ -961,10 +1162,14 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
                                       "确认文件格式、尺寸或转码状态")
 
             await _dismiss_guides(page)
+            # 风控「扫码验证」弹窗（空二维码也弹）会挡住描述输入框，先清掉再填。
+            await _clear_verify_modal(page, on_stage=on_stage)
             await _notify_stage(on_stage, "正在填写快手描述与可见权限…")
             if body and not await _fill_first(page, _DESC_SEL, body):
-                await _dump(page, "no-editor-fill")
-                return False, "", "已上传媒体，但未找到作品描述输入框"
+                await _clear_verify_modal(page, force_close=True)
+                if not await _fill_first(page, _DESC_SEL, body):
+                    await _dump(page, "no-editor-fill")
+                    return False, "", "已上传媒体，但未找到作品描述输入框"
             if not await _choose_visibility(page, visibility):
                 await _dump(page, "visibility-failed")
                 return False, "", f"未能设置快手查看权限({visibility})，已停止提交以保留你的权限设置"

@@ -105,8 +105,8 @@
           <div class="publish-permission" id="pub-sh-original-wrap">
             <label class="field" for="pub-sh-original">声明原创</label>
             <select id="pub-sh-original" aria-label="视频号声明原创">
-              <option value="0">不声明</option>
               <option value="1">勾选声明原创</option>
+              <option value="0">不声明</option>
             </select>
           </div>
           <div class="publish-permission">
@@ -706,6 +706,118 @@
         <th class="task-check-col"><input type="checkbox" id="ac-task-check-all" aria-label="全选当前列表任务" onchange="toggleSelectAllAcTasks(this.checked)"></th>
         <th>原文与拟发文案</th><th>目标与账号</th><th>互动类型</th><th>计划时间</th><th>执行通道</th><th>状态</th><th style="text-align:right">操作</th>
       </tr></thead><tbody id="ac-task-table"></tbody></table></div>
+    </div>
+  </section>
+
+  <!-- 自动弹幕(原独立页 /danmaku 并入 SPA):AI 写稿 → 人工审阅 → 统一发送 -->
+  <section data-panel="danmaku-auto" class="danmaku-only">
+    <!-- 草稿与发送 -->
+    <div class="card" data-section="workspace">
+      <div class="card-head">
+        <span class="card-ic"><svg><use href="#i-bolt"/></svg></span>
+        <h2>草稿与发送 <span class="sub">AI 写稿 → 人工审阅 → 统一发送 · 抖音弹幕 / B站弹幕与评论</span></h2>
+      </div>
+      <div class="stack">
+        <div class="ac-policy-strip" id="da-engine-strip" data-state="ok">
+          <div class="ac-policy-copy">
+            <b>全局自动补弹幕配置(只读)</b>
+            <p id="da-engine-desc">引擎每日检查当日新作品并自动补发弹幕;读取设置中…</p>
+          </div>
+          <div class="ac-policy-actions">
+            <button type="button" class="ghost sm" onclick="openEngineSettingsSection()">采集与运行设置 →</button>
+          </div>
+        </div>
+
+        <div class="ac-section-box">
+          <div class="ac-section-title"><span>1. 选择平台、账号与作品</span></div>
+          <div class="form-grid cols-auto">
+            <div class="form-field">
+              <label for="da-platform">平台</label>
+              <select id="da-platform" aria-label="平台" onchange="onDaPlatformChange()">
+                <option value="douyin">抖音</option>
+                <option value="bilibili">B站</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="da-account">账号</label>
+              <select id="da-account" aria-label="账号" onchange="onDaAccountChange(this.value)"></select>
+            </div>
+            <div class="form-field" id="da-work-wrap">
+              <label for="da-work">作品</label>
+              <select id="da-work" aria-label="作品" onchange="onDaWorkChange()"></select>
+            </div>
+            <div class="form-field hidden" id="da-biliwork-wrap">
+              <label for="da-biliwork">B站作品(来自本账号管理)</label>
+              <select id="da-biliwork" aria-label="B站作品" onchange="onDaBiliWorkChange()"></select>
+            </div>
+            <div class="form-field hidden" id="da-bvid-wrap">
+              <label for="da-bvid">或手动填 BV 号 / 链接</label>
+              <input id="da-bvid" placeholder="留空 = 用左侧下拉选中的作品" onchange="onDaBvidChange()">
+            </div>
+            <div class="form-field hidden" id="da-bilikind-wrap">
+              <label for="da-bilikind">发送类型</label>
+              <select id="da-bilikind" aria-label="发送类型">
+                <option value="danmaku">弹幕</option>
+                <option value="comment">评论</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="ac-section-box">
+          <div class="ac-section-title"><span>2. 生成参数</span></div>
+          <div class="form-grid cols-auto">
+            <div class="form-field">
+              <label for="da-count">生成条数(1–50)</label>
+              <input id="da-count" type="number" value="10" min="1" max="50">
+              <p class="field-help">页面级参数,与引擎「自动补弹幕」的每批条数(上方配置)相互独立。</p>
+            </div>
+            <div class="form-field">
+              <label for="da-topic">侧重点(可选,给 AI 的提示)</label>
+              <input id="da-topic" maxlength="200" placeholder="例如:强调画面质感 / 吐槽剧情 / 问观众看法">
+            </div>
+          </div>
+          <div class="form-actions">
+            <span class="status-text" id="da-msg-gen" role="status" aria-live="polite"></span>
+            <button type="button" id="da-gen-ai" onclick="daGenerate(true)"><svg><use href="#i-sparkles"/></svg>AI 生成草稿</button>
+            <button type="button" class="ghost" id="da-gen-tpl" onclick="daGenerate(false)"><svg><use href="#i-list"/></svg>用模板生成</button>
+          </div>
+        </div>
+
+        <div class="ac-section-box">
+          <div class="ac-section-title"><span>3. 审阅与调整 <span class="mut" id="da-task-count"></span></span></div>
+          <div class="eng-sticky-bar" style="margin-bottom:10px">
+            <div class="eng-sticky-status"><span class="mut" id="da-fail-hint"></span></div>
+            <div class="eng-sticky-actions">
+              <button type="button" id="da-run-all" onclick="daRunBatch(false)"><svg><use href="#i-send"/></svg>发送本批弹幕</button>
+              <button type="button" class="ghost" id="da-retry-failed" onclick="daRunBatch(true)">只重发失败</button>
+              <button type="button" class="ghost" id="da-refresh" onclick="daLoadTasks()"><svg><use href="#i-refresh"/></svg>刷新</button>
+              <button type="button" class="ghost danger" id="da-clear-drafts" onclick="daClearDrafts()"><svg><use href="#i-trash"/></svg>清空草稿</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table aria-label="自动弹幕草稿审阅"><thead><tr>
+            <th style="width:60px">ID</th><th style="width:90px">状态</th><th>弹幕内容(可直接编辑)</th><th style="width:110px">来源</th><th style="width:80px">操作</th>
+          </tr></thead><tbody id="da-task-body"></tbody></table></div>
+          <div class="form-actions" style="margin-top:8px">
+            <span class="status-text" id="da-msg-run" role="status" aria-live="polite"></span>
+          </div>
+          <p class="hint">发送时每条间隔 15–30 秒随机,平台明确拒绝会立即停止;草稿可直接改文字,改完失焦即保存。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 发送历史 -->
+    <div class="card" data-section="history">
+      <div class="card-head">
+        <span class="card-ic"><svg><use href="#i-clock"/></svg></span>
+        <h2>发送历史 <span class="sub">仅当前作品 · 按批次分组</span></h2>
+        <span class="mut" id="da-history-summary" style="margin-left:auto"></span>
+      </div>
+      <div class="table-wrap da-history-wrap">
+        <table aria-label="自动弹幕发送历史"><thead><tr>
+          <th style="width:70px">ID</th><th style="width:90px">状态</th><th>弹幕</th><th style="width:180px">发送时间</th>
+        </tr></thead><tbody id="da-history-body"></tbody></table>
+      </div>
     </div>
   </section>
 

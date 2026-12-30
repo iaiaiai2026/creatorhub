@@ -17,7 +17,7 @@ from sqlmodel import select
 
 from ..db import get_session
 from ..models import AgentRun, AgentWorkflow
-from .config import AgentSettings, get_settings, list_channels
+from .config import AgentSettings, get_fallback_settings, get_settings, list_channels
 from .conversations import HISTORY_TURNS, ancestry, context_key, history_context
 from .media import (
     MAX_ATTACHMENTS,
@@ -187,6 +187,36 @@ def bounded(value: dict, secrets=()) -> dict:
 
 
 async def execute_run(
+    run_id: str,
+    body: RunInput,
+    cfg: AgentSettings,
+    previous_context: dict | None = None,
+    attachments: list[dict] | None = None,
+):
+    """单次分析 + 兜底渠道自动切换。
+
+    默认渠道出现连接拒绝/超时/429 冷却/5xx 时,若配置了兜底渠道
+    (agent.fallback_channel_id),用兜底渠道整体重跑一次;其余错误
+    按原语义落库 failed。
+    """
+    try:
+        await _execute_run_once(run_id, body, cfg, previous_context, attachments)
+    except ModelError as exc:
+        fb = get_fallback_settings()
+        if (exc.retryable and fb and fb.enabled and fb.base_url and fb.model
+                and fb.base_url.rstrip("/") != cfg.base_url.rstrip("/")):
+            # 清掉默认渠道那轮的报错痕迹,并把渠道名标成实际应答的兜底渠道
+            update_run(run_id, status="running", error="",
+                       channel_name=fb.display_name or "兜底渠道")
+            try:
+                await _execute_run_once(run_id, body, fb, previous_context, attachments)
+            except ModelError:
+                pass    # 兜底渠道也失败;_execute_run_once 已落库 failed
+            return
+        update_run(run_id, status="failed", error=str(exc))
+
+
+async def _execute_run_once(
     run_id: str,
     body: RunInput,
     cfg: AgentSettings,
@@ -444,6 +474,7 @@ async def execute_run(
         update_run(run_id, status="failed", error="分析达到 180 秒总时限；未自动重试")
     except ModelError as exc:
         update_run(run_id, status="failed", error=str(exc))
+        raise
     except Exception:
         update_run(run_id, status="failed", error="分析未完成；请检查所选任务、配置或本地数据后重试")
     finally:

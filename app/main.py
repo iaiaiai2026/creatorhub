@@ -53,7 +53,8 @@ def create_app() -> FastAPI:
     """装配本地 FastAPI 应用实例（导入阶段不启动浏览器或后台协程）。"""
     _ensure_standard_mime_types()
     application = FastAPI(title="CreatorHub", lifespan=lifespan)
-    application.add_middleware(LocalAccessMiddleware)
+    application.add_middleware(LocalAccessMiddleware,
+                               cfg_getter=lambda: runtime.cfg)
     application.add_middleware(RequestLoggingMiddleware, cfg_getter=lambda: runtime.cfg)
     register_routes(application)
     application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")

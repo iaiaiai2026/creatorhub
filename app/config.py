@@ -176,12 +176,27 @@ class EngineConfig:
     work_health_zero_play_hours: float = 6.0  # 作品发布满 N 小时仍 0 播 -> 预警(限流信号)
     work_health_recent_days: int = 7          # 只体检最近 N 天内发布的作品
     work_health_stat_snapshots: bool = True   # 顺带记录账号粉丝/作品数每日快照(供「数据」趋势视图)
+    # ── 自动补弹幕(每日):抖音/B站当日发布的作品,弹幕少于阈值就 AI 生成一批补发 ──
+    auto_danmaku_enabled: bool = True          # 总开关
+    auto_danmaku_interval_seconds: int = 1800  # 每账号多久检查一次当日作品(最小间隔)
+    auto_danmaku_min_count: int = 5            # 现有弹幕数低于该值才补
+    auto_danmaku_batch_min: int = 40           # 每批 AI 弹幕随机条数下限
+    auto_danmaku_batch_max: int = 50           # 每批 AI 弹幕随机条数上限
+    # ── 发布失败自动派修(claude CLI)── 本机定制项，上游保持空默认；配置后由 ai_fix 读取
+    ai_fix_claude_bin: str = ""               # claude CLI 可执行文件路径；空=走 PATH 上的 claude
+    ai_fix_feishu_send: str = ""              # 飞书简报脚本路径；空=简报内省略发送命令
+    ai_fix_feishu_chat_id: str = ""           # 飞书群 chat_id；空=同上
+    ai_fix_gateway_db: str = ""               # cc-switch DB 路径；空=跳过日志探测，直接用回退模型
+    ai_fix_fallback_model: str = ""           # 网关报 unknown provider 时的回退模型
+    ai_fix_fallback_base_url: str = ""        # 回退直连的 base URL(如本地 oMLX)；空=不启用回退直连
+    ai_fix_fallback_token: str = ""           # 回退直连的 auth token
 
 
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8000
+    lan_access: bool = False              # 开启后局域网(私网) peer 也可访问并操作工作台
 
 
 @dataclass
@@ -265,7 +280,8 @@ def load_config(path: str | None = None) -> Config:
     if p.exists():
         raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         s = raw.get("server", {})
-        cfg.server = ServerConfig(**{k: s[k] for k in ("host", "port") if k in s})
+        cfg.server = ServerConfig(**{k: s[k] for k in ("host", "port", "lan_access")
+                                     if k in s})
         e = raw.get("engine", {})
         cfg.engine = EngineConfig(**{k: v for k, v in e.items()
                                      if k in EngineConfig.__dataclass_fields__})

@@ -14,6 +14,7 @@ from ..models import AppSetting
 
 SETTINGS_KEY = "agent.settings.v1"
 CHANNELS_KEY = "agent.channels.v1"
+FALLBACK_CHANNEL_KEY = "agent.fallback_channel_id"
 _settings_lock = threading.RLock()
 
 
@@ -264,6 +265,34 @@ def activate_channel(channel_id: str) -> dict:
         store.active_channel_id = chosen.id
         _persist_channels(session, store)
         return _public_channels(store, chosen.id)
+
+
+def get_fallback_channel_id() -> str:
+    """兜底渠道 ID:默认渠道连接失败/限流时自动切换到这里。"""
+    with get_session() as session:
+        row = session.get(AppSetting, FALLBACK_CHANNEL_KEY)
+        return (row.value or "").strip() if row else ""
+
+
+def set_fallback_channel_id(channel_id: str) -> None:
+    with _settings_lock, get_session() as session:
+        row = session.get(AppSetting, FALLBACK_CHANNEL_KEY) or AppSetting(key=FALLBACK_CHANNEL_KEY)
+        row.value = (channel_id or "").strip()
+        session.add(row)
+        session.commit()
+
+
+def get_fallback_settings() -> AgentSettings | None:
+    """返回可用的兜底渠道配置;未配置/不存在/未填全时返回 None。"""
+    cid = get_fallback_channel_id()
+    if not cid:
+        return None
+    try:
+        with get_session() as session:
+            item = _channel(_load_channels(session), cid)
+            return AgentSettings(**item.model_dump(exclude={"id"}))
+    except ValueError:
+        return None
 
 
 def delete_channel(channel_id: str) -> dict:

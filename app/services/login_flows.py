@@ -4,8 +4,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
+import asyncio
 import json
 import logging
+import uuid
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -18,7 +20,7 @@ from app.account_merge import (
 )
 from app.browser import interactive_bilibili_login, interactive_channels_login, interactive_creator_login, interactive_facebook_login, interactive_instagram_login, interactive_ks_creator_login, interactive_ks_login, interactive_login, interactive_rednote_creator_login, interactive_rednote_login, interactive_tiktok_login, interactive_twitter_login, interactive_xhs_creator_login, interactive_xhs_login, interactive_youtube_login
 from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
-from app.browser.manager import format_browser_launch_error
+from app.browser.manager import foreground_display, format_browser_launch_error
 from app.browser.ip_fingerprint import derive_ip_fingerprint
 from app.db import get_session
 from app.models import AccountRiskState, DouyinAccount
@@ -40,6 +42,7 @@ from app.services import account_profiles as account_profiles_service
 from app.services import browser_runtimes as browser_runtimes_service
 from app.services import login_sessions as login_sessions_service
 from app.services import proxies as proxies_service
+from app.services.task_rules import has_collection_session
 
 
 async def _run_login(task_id: str, creator: bool = False, account_id: int | None = None,
@@ -231,7 +234,8 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
         async with _login_guard():
             if is_adspower_login:
                 # 先真正拉起并附着 AdsPower CDP，再把前端状态切换为 waiting("浏览器已打开")
-                await app_runtime.browser.open_headed(identity, foreground=True)
+                await app_runtime.browser.open_headed(
+                    identity, foreground=True, display=foreground_display())
                 login_environment = app_runtime.browser.environment_snapshot(identity, headless=False)
                 if proxy_warning and isinstance(login_environment, dict):
                     login_environment = {**login_environment, "proxy_warning": proxy_warning}
@@ -667,6 +671,84 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
     finally:
         if proxy_reservation_key:
             release_proxy_reservation(proxy_reservation_key)
+
+
+async def start_account_relogin(account_id: int, scope: str = "auto") -> dict:
+    """重新登录共享入口(API 端点与 monitor 自动弹扫码窗共用)。
+
+    更新原账号登录态:账号是创作者号则走创作中心。开窗即把账号置 invalid 并
+    抑制失效通知(sweep 的 invalid_notified_revision 对齐到当前 revision,
+    「请扫码」提示由调用方承载)。已有同账号登录窗时复用并置顶(返回值带
+    task_id/status="opening"),不同账号占窗或已有手动浏览器窗口时 409。"""
+    if app_runtime.browser is None:
+        raise HTTPException(503, "浏览器未就绪")
+    with get_session() as s:
+        acc = s.get(DouyinAccount, account_id)
+        if not acc:
+            raise HTTPException(404, "账号不存在")
+        platform = acc.platform
+        requested_scope = str(scope or "auto").strip().lower()
+        if requested_scope not in {"auto", "read", "creator"}:
+            raise HTTPException(400, "登录范围取值无效")
+        if platform in ("xhs", "rednote", "kuaishou", "douyin"):
+            if requested_scope != "auto":
+                is_creator = requested_scope == "creator"
+            elif platform == "xhs" and acc.xhs_read_expired != acc.xhs_creator_expired:
+                is_creator = acc.xhs_creator_expired
+            elif platform in ("xhs", "rednote", "kuaishou"):
+                # 小红书、海外小红书与快手主站扫码均可同时支持读取与创作者中心发布，
+                # 仅在账号完全没有主站态（纯创作者登录账号）时，auto 才回落到创作者中心登录。
+                is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state)
+            else:
+                is_creator = bool(acc.creator_storage_state)
+        else:
+            # 其余平台均为单一会话登录，统一走主登录流程以同步更新 storage_state 与 creator_storage_state。
+            is_creator = False
+
+    reused = await login_sessions_service._reuse_or_reject_interactive_login(
+        platform, is_creator, account_id)
+    if reused is not None:
+        # 窗口已开着:同样抑制失效通知，避免 sweep 重复推送「已失效」。
+        with get_session() as s:
+            acc = s.get(DouyinAccount, account_id)
+            if acc:
+                acc.invalid_notified_revision = acc.login_revision
+                s.add(acc); s.commit()
+        reused["login_scope"] = "creator" if is_creator else "read"
+        return reused
+
+    with get_session() as s:
+        acc = s.get(DouyinAccount, account_id)
+        if not acc:
+            raise HTTPException(404, "账号不存在")
+        # 重登会清空旧认证 Cookie；完成扫码校验前账号不应继续显示“正常”。
+        # 小红书仅补创作者登录时保留主站 Cookie，若主站仍有效则无需将整个账号置为 invalid；
+        # 走主站重登时会清空整个 Context 的 Cookie，因此主站与创作者态一并置为待重登。
+        other_scope_available = (
+            platform == "xhs" and is_creator and has_collection_session(acc)
+        )
+        if not other_scope_available:
+            acc.status = "invalid"
+        if platform == "xhs":
+            if is_creator:
+                acc.xhs_creator_expired = True
+            else:
+                acc.xhs_read_expired = True
+                acc.xhs_creator_expired = True
+        acc.login_revision += 1
+        # 开窗即通知:把失效通知去重列对齐到新 revision，sweep 不再重复推「已失效」。
+        acc.invalid_notified_revision = acc.login_revision
+        s.add(acc)
+        s.commit()
+    task_id = uuid.uuid4().hex
+    app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
+        status="opening", platform=platform, creator=is_creator,
+        account_id=account_id)
+    asyncio.create_task(_run_login(task_id, creator=is_creator,
+                                   account_id=account_id, platform=platform))
+    return {"task_id": task_id, "status": "opening",
+            "login_scope": "creator" if is_creator else "read",
+            "hint": "已打开浏览器窗口,请扫码重新登录该账号"}
 
 
 def _friendly_login_error(

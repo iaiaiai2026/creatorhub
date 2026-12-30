@@ -216,6 +216,9 @@ const PAGE_META = {
   danmaku: {
     title: "弹幕监控", desc: "监控短视频播放器内的弹幕，保留每条弹幕在视频中的时间点。"
   },
+  "danmaku-auto": {
+    title: "自动弹幕", desc: "为自己作品的弹幕 AI 写稿，人工审阅后按视频时间轴统一发送；支持抖音弹幕与 B 站弹幕/评论。"
+  },
   hub: {
     title: "矩阵数据与私信", desc: "横向对比全部账号涨粉、播放、0播异常与全平台聚合私信，或下钻单账号明细。"
   },
@@ -367,7 +370,8 @@ function applyPlatformUI() {
   document.body.classList.toggle("pf-youtube", !GLOBAL_MODE && PLATFORM === "youtube");
   // 视频号:只有本账号数据,隐藏「监控他人作品/评论」相关入口(.notsh-only)
   document.body.classList.toggle("pf-channels", !GLOBAL_MODE && pfIsChannels(PLATFORM));
-  if (!["douyin", "bilibili"].includes(PLATFORM) && CURRENT_TAB === "danmaku") switchTab("overview");
+  if (!["douyin", "bilibili"].includes(PLATFORM) && (CURRENT_TAB === "danmaku" || CURRENT_TAB === "danmaku-auto")) switchTab("overview");
+  else if (CURRENT_TAB === "danmaku-auto" && typeof syncDanmakuAutoPlatform === "function") syncDanmakuAutoPlatform();
   document.querySelectorAll(".pswitch button").forEach(b => {
     const active = GLOBAL_MODE ? b.dataset.pf === "all" : b.dataset.pf === PLATFORM;
     b.classList.toggle("active", active);
@@ -1118,6 +1122,7 @@ function switchTab(name, pushHistory = false) {
   if (name === "tiktok-tools") populateTikTokAccounts();
   if (name === "youtube-tools") populateYouTubeToolsAccounts();
   if (name === "queue") refreshTaskQueue();
+  if (name === "danmaku-auto" && typeof initDanmakuAutoPanel === "function") initDanmakuAutoPanel();
   if (name === "risk-control") refreshRiskCenter();
   if (name === "notifications") { refreshChannels(); refreshNotificationHistory(true); refreshWebhooks(); }
   if (changed && !["agent", "hub", "share-download", "link-convert", "collections", "queue", "risk-control", "notifications", "settings"].includes(name)) loop();

@@ -229,6 +229,11 @@ def _runtime_dependencies() -> dict[str, Any]:
             last_tick.isoformat(timespec="seconds") + "Z" if last_tick is not None else None
         ),
         "engine_loop_ticks": int(getattr(eng, "_loop_tick_count", 0) or 0) if eng is not None else 0,
+        "engine_current_step": getattr(eng, "_current_step", None),
+        "engine_step_started_at": (
+            getattr(eng, "_step_started_at", None).isoformat(timespec="seconds") + "Z"
+            if getattr(eng, "_step_started_at", None) is not None else None
+        ),
         "publish_sem_locked": bool(pub_sem.locked()) if pub_sem is not None else False,
         "publishing_task_ids": sorted(getattr(eng, "_publishing", ()) or ()) if eng is not None else [],
         "publish_worker_active": bool(pub_worker is not None and not pub_worker.done()),

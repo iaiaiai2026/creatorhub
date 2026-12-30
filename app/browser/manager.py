@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import glob
 import hashlib
 import json
 import logging
@@ -56,6 +57,14 @@ from .xhs_interaction import XhsInteractionPolicy, XhsVisibleActionGate
 _PROXY_WEBRTC_ARGS = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--enforce-webrtc-ip-permission-check",
+]
+
+# 抖音/视频号播放页会弹「要打开 xdg-open 吗?」外部协议框：抢焦点并遮挡页面，
+# 导致写弹幕/评论/发布的点击落空。本地旧版 manager 一直在 native 分支静默它，
+# 上游升级把定义与使用都丢了（2026-12-25 回补）。
+_EXTERNAL_PROTOCOL_ARGS = [
+    "--disable-features=ExternalProtocolDialog",
+    "--disable-external-protocol-dialog",
 ]
 
 # Unprefixed www.rednote.com/explore & /login 302-redirect via EdgeOne to
@@ -410,6 +419,29 @@ def _bridge_cookies(states: tuple, existing: List[dict] | None = None) -> List[d
                 continue
             candidates[key] = cookie
     return list(candidates.values())
+
+
+def foreground_display() -> str | None:
+    """用户面向窗口（扫码登录/手动账号浏览器）使用的 X11 display。
+
+    服务进程整体钉在 Xvfb :99；用户要亲手操作的窗口弹到物理桌面 :0。
+    CREATORHUB_FOREGROUND_DISPLAY 置空 = 跟随进程默认（:99）。"""
+    return os.environ.get("CREATORHUB_FOREGROUND_DISPLAY", ":0").strip() or None
+
+
+def _display_env(display: str) -> Dict[str, str]:
+    """给浏览器子进程覆盖 DISPLAY/XAUTHORITY，指向物理桌面的 Xwayland。"""
+    env = dict(os.environ)
+    env["DISPLAY"] = display
+    env["XDG_SESSION_TYPE"] = "x11"
+    runtime_dir = f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    # mutter 每次重启都会重新生成 Xauth 文件，按 mtime 取最新的那个。
+    auths = sorted(glob.glob(f"{runtime_dir}/.mutter-Xwaylandauth.*"),
+                   key=os.path.getmtime)
+    if auths:
+        env["XAUTHORITY"] = auths[-1]
+    return env
 
 
 class BrowserManager:
@@ -1449,7 +1481,8 @@ class BrowserManager:
 
     # ── 持久化 context ──
     async def _launch_persistent(self, identity: Identity, headless: bool = True,
-                                 *, start_minimized: bool = False
+                                 *, start_minimized: bool = False,
+                                 display: str | None = None
                                  ) -> BrowserContext:
         requested_headless = bool(headless)
         effective_backend = self.effective_browser_backend(identity)
@@ -1592,6 +1625,17 @@ class BrowserManager:
                 # 后台无头实例绝不能把默认的 HeadlessChrome UA 裸发给 TikTok 等站点 WAF，
                 # 统一清洗为正常 Chrome UA（有头窗口仍完全保留原生 UA，不做覆写）。
                 kwargs["user_agent"] = ua
+            # 2026-12-25 回补上游升级丢掉的本地调优：no_viewport 又不给 --window-size 时
+            # Chromium 退回 800x600 默认窗口——抖音固定底栏的「发布」按钮会被挤到左侧栏
+            # 下面被拦 pointer events，点发布永远超时；且抖音播放页会弹「要打开 xdg-open
+            # 吗?」外部协议框抢焦点遮页面。旧版 manager native 分支两条都有，一并回补。
+            win_w = min(max(int(identity.viewport_w or 0) or 1600, 1200), 1900)
+            win_h = min(max(int(identity.viewport_h or 0) or 1000, 800), 1040)
+            native_args.append(f"--window-size={win_w},{win_h}")
+            native_args.append("--window-position=0,0")
+            for flag in _EXTERNAL_PROTOCOL_ARGS:
+                if flag not in native_args:
+                    native_args.append(flag)
             kwargs["args"] = native_args
         if proxy:
             kwargs["proxy"] = proxy
@@ -1608,6 +1652,9 @@ class BrowserManager:
                     )
         if ignore_default_args:
             kwargs["ignore_default_args"] = ignore_default_args
+        if display and not headless:
+            # 用户面向的有头窗口：子进程弹到指定 display（默认物理桌面 :0）。
+            kwargs["env"] = _display_env(display)
         ctx = None
         launch_exc: Exception | None = None
         try:
@@ -2335,15 +2382,15 @@ class BrowserManager:
         async with self._cv_lock:
             if self._contexts.get(key) is not ctx:
                 return None
-            startup = self._startup_pages.get(key, ())
-            if not startup:
-                return None
             try:
                 open_pages = [
                     p for p in (getattr(ctx, "pages", ()) or ())
                     if not p.is_closed()
                 ]
             except Exception:
+                return None
+            startup = self._startup_pages.get(key, ())
+            if not startup:
                 return None
             if len(open_pages) != 1:
                 return None
@@ -2372,13 +2419,18 @@ class BrowserManager:
             try:
                 page = await ctx.new_page()
             except Exception as exc:
+                _log.info("new_page first attempt failed (%s: %s); relaunching",
+                          type(exc).__name__, exc)
                 # A user can close the headed Chromium window directly. Patchright
                 # then leaves the now-closed BrowserContext object in our cache for
                 # a short time, so the next click would otherwise fail forever with
                 # TargetClosedError. Evict and relaunch the same account profile
                 # once; login cookies are bridged again by context_for().
                 detail = f"{type(exc).__name__}: {exc}".lower()
-                if "targetclosed" not in detail and "has been closed" not in detail:
+                # "failed to open a new tab":headed 窗口只剩最后一个 tab 时,
+                # page.close() 触发浏览器自退,ctx.new_page() 与其 teardown 竞态失败。
+                if ("targetclosed" not in detail and "has been closed" not in detail
+                        and "failed to open a new tab" not in detail):
                     raise
                 await self.close_context(identity.key)
                 ctx = await self.context_for(identity)
@@ -2907,7 +2959,8 @@ class BrowserManager:
 
     async def open_headed(
             self, identity: Identity, *,
-            foreground: bool = True, minimized: bool = False) -> BrowserContext:
+            foreground: bool = True, minimized: bool = False,
+            display: str | None = None) -> BrowserContext:
         """Return one account-owned headed context.
 
         Non-XHS accounts used to launch a visible context without registering it
@@ -2927,7 +2980,7 @@ class BrowserManager:
                 and identity.key in self._contexts
             )
         )
-        if reuse_resident:
+        if reuse_resident and display is None:
             snapshot = (
                 capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
                 if (foreground and not minimized) else None
@@ -2966,7 +3019,8 @@ class BrowserManager:
         await self.close_context(identity.key)
         await self._close_same_profile_aliases(identity)
         ctx = await self._launch_persistent(
-            identity, headless=False, start_minimized=minimized)
+            identity, headless=False, start_minimized=minimized,
+            display=display)
         effective_backend = self.effective_browser_backend(identity)
         runtime_id = (
             self.effective_fingerprint_runtime_id(identity)

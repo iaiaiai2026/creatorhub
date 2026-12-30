@@ -33,6 +33,7 @@ from app.engine.comment_rules_runner import CommentRuleRunnerMixin
 from app.engine.comment_task_runner import CommentTaskRunnerMixin
 from app.engine.comment_watches import CommentWatchMixin
 from app.engine.comment_watches_ext import CommentWatchPlatformsMixin
+from app.engine.danmaku_auto import DanmakuAutoMixin
 from app.engine.danmaku_watches import DanmakuWatchMixin
 from app.engine.download_jobs import MediaDownloadMixin
 from app.engine.feed_downloads import FeedDownloadMixin
@@ -52,6 +53,7 @@ class MonitorEngine(
     SocialTargetScanMixin,
     NoteTargetScanMixin,
     DanmakuWatchMixin,
+    DanmakuAutoMixin,
     GrowthWatchMixin,
     FeedWatchMixin,
     FeedDownloadMixin,
@@ -82,6 +84,8 @@ class MonitorEngine(
         # 同一时刻最多并发活跃的账号数(错峰,降低"多号同时活跃"特征)
         self._active_sem = asyncio.Semaphore(max(1, cfg.engine.active_accounts))
         self._inflight: set = set()           # 正在抓取的目标,避免同目标并发
+        self._auto_danmaku_last: dict[int, float] = {}   # 账号 -> 上次自动补弹幕检查时间(monotonic 无关,wall clock)
+        self._auto_danmaku_running: set[int] = set()     # 正在补弹幕的账号 id
         self._publish_sem = asyncio.Semaphore(1)      # 有头浏览器发布串行(防止多窗抢焦点)
         self._api_publish_sem = asyncio.Semaphore(3)  # 纯 API 发布独立并发通道
         self._publishing: set[int] = set()
@@ -809,6 +813,7 @@ class MonitorEngine(
             self._check_work_health, self._process_xhs_dm_automation, self._process_publish,
             self._process_comment_rules, self._process_comment_tasks,
             self._process_action_tasks, self._process_collection_jobs,
+            self._auto_danmaku_topup, self._sweep_account_invalid,
         )
         next_maintenance_at = 0.0
         next_recovery_at = time.monotonic() + 60
@@ -839,10 +844,13 @@ class MonitorEngine(
             for step in (scans + maintenance if maintenance_due else scans):
                 if not self._running:
                     return
+                self._current_step = step.__name__
+                self._step_started_at = datetime.utcnow()
                 try:
                     await step()
                 except Exception:
                     log.exception("调度步骤 %s 失败", step.__name__)
+            self._current_step = None
             if maintenance_due:
                 next_maintenance_at = time.monotonic() + 15
             try:
@@ -992,7 +1000,11 @@ class MonitorEngine(
             determinate = False
             pct = None
 
-        from app.services.collections import _collection_error_for_display, _collection_verify_url
+        from app.services.collections import (
+            _active_risk_verification_url,
+            _collection_error_for_display,
+            _collection_verify_url,
+        )
 
         raw_err = str(error or (job.error.splitlines()[-1] if job.error else "") or "")
         needs_verify_action = bool(
@@ -1010,11 +1022,19 @@ class MonitorEngine(
         )
         action_req = None
         if needs_verify_action:
+            saved_vurl = ""
+            try:
+                from app.models import AccountRiskState
+                with get_session() as s:
+                    rs = s.get(AccountRiskState, int(job.account_id))
+                saved_vurl = _active_risk_verification_url(job.platform, rs)
+            except Exception:
+                saved_vurl = ""
             action_req = {
                 "kind": "open_browser",
                 "label": "打开验证页",
                 "account_id": int(job.account_id),
-                "url": _collection_verify_url(job),
+                "url": _collection_verify_url(job, account_verification_url=saved_vurl),
             }
         display_err = (
             _collection_error_for_display(
@@ -1408,8 +1428,13 @@ class MonitorEngine(
                     RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}:
                 # 即使已经采到部分结果，验证码/登录态/网络异常也属于本次读取失败；
                 # 不能再记 success，否则会立即放行下一次重读并覆盖风险信号。
+                v_url = str(result.get("verification_url") or "").strip()
                 failure = self.risk.record_failure(
-                    account_id, OperationKind.READ_HEAVY, job_error)
+                    account_id,
+                    OperationKind.READ_HEAVY,
+                    job_error,
+                    verification_url=v_url,
+                )
                 if category == RiskCategory.RISK and self.risk._cooldown_active():
                     manual_hold = bool(
                         self.risk._cooldown_active()
@@ -1485,7 +1510,12 @@ class MonitorEngine(
             raise
         except Exception as exc:
             if classify_platform_error(exc)[0] != RiskCategory.AUTH or not self._collection_login_changed(account):
-                self.risk.record_failure(account_id, OperationKind.READ_HEAVY, exc)
+                self.risk.record_failure(
+                    account_id,
+                    OperationKind.READ_HEAVY,
+                    exc,
+                    verification_url=str(getattr(exc, "verification_url", "") or ""),
+                )
             with get_session() as s:
                 job = s.get(KeywordCollectionJob, job_id)
                 if job and job.status == "running" and not job.cancel_requested:

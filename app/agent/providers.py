@@ -21,9 +21,12 @@ from .telemetry import extract_telemetry
 class ModelError(Exception):
     """Public, deliberately credential-free model failure."""
 
-    def __init__(self, message, *, telemetry=None):
+    def __init__(self, message, *, telemetry=None, retryable: bool = False):
         super().__init__(message)
         self.telemetry = telemetry
+        # retryable: connection refused / timeout / 429 cooldown / 5xx —
+        # worth one automatic retry on the fallback channel.
+        self.retryable = retryable
 
 
 @dataclass
@@ -136,7 +139,8 @@ class ModelSession:
         try:
             return await asyncio.wait_for(self._complete_stream(tools), timeout=self.settings.timeout_seconds)
         except asyncio.TimeoutError as exc:
-            raise ModelError("模型流式请求超时；已保留接收内容，未自动重试", telemetry=self._last_telemetry) from exc
+            raise ModelError("模型流式请求超时；已保留接收内容，未自动重试",
+                             telemetry=self._last_telemetry, retryable=True) from exc
 
     def _progress(self, stream):
         telemetry = extract_telemetry(stream.payload(), self.settings.provider, secrets=(self.settings.api_key,))
@@ -161,7 +165,11 @@ class ModelSession:
                         if response.status_code == 403:
                             raise ModelError("模型服务返回 HTTP 403：推理请求被拒绝；请检查密钥的模型/接口权限及上游访问策略。模型目录可用不代表推理权限可用")
                         if response.status_code == 429:
-                            raise ModelError("模型服务返回 HTTP 429：请求频率或额度受限；请检查上游额度，未自动重试")
+                            raise ModelError("模型服务返回 HTTP 429：请求频率或额度受限；请检查上游额度，未自动重试",
+                                             retryable=True)
+                        if response.status_code >= 500:
+                            raise ModelError(f"模型服务返回 HTTP {response.status_code}：上游暂时不可用",
+                                             retryable=True)
                         if response.status_code in {404, 405}:
                             raise ModelError(f"模型服务返回 HTTP {response.status_code}：推理接口路径不存在；请检查 /v1 前缀、路径模式和所选协议")
                         if response.status_code in {400, 422} and self.has_images:
@@ -184,9 +192,11 @@ class ModelSession:
         except StreamError as exc:
             raise ModelError(str(exc), telemetry=self._last_telemetry) from exc
         except httpx.TimeoutException as exc:
-            raise ModelError("模型流式请求超时；已保留接收内容，未自动重试", telemetry=self._last_telemetry) from exc
+            raise ModelError("模型流式请求超时；已保留接收内容，未自动重试",
+                             telemetry=self._last_telemetry, retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise ModelError("模型流式连接中断；已保留接收内容，请检查服务地址与网络，未自动重试", telemetry=self._last_telemetry) from exc
+            raise ModelError("模型流式连接中断；已保留接收内容，请检查服务地址与网络，未自动重试",
+                             telemetry=self._last_telemetry, retryable=True) from exc
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError) as exc:
             raise ModelError("模型流式字段格式异常；请检查上游是否完整实现所选协议", telemetry=self._last_telemetry) from exc
 

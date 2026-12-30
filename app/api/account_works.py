@@ -391,6 +391,12 @@ async def sync_account_works(account_id: int, async_mode: bool = False):
                     AccountWork.item_id == w["item_id"])).first()
                 if existing:
                     for k, v in w.items():
+                        # 频道卡片对新视频常不带发布时间/播放量(0),
+                        # 不要把已补齐的值冲回 0,否则列表按时间排序时新作品沉底、播放被清零
+                        if (k in ("create_time", "play_count", "like_count",
+                                  "comment_count", "collect_count", "share_count")
+                                and not v and getattr(existing, k, 0)):
+                            continue
                         setattr(existing, k, v)
                     existing.fetched_at = now
                     s.add(existing)

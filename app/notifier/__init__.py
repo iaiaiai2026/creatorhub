@@ -669,6 +669,17 @@ _NOTIFY_TO_WEBHOOK_EVENT = {
 }
 
 
+def _channel_owns_platform(raw_config: str, platform: str) -> bool:
+    """渠道 config 声明 platforms 时只接该平台的发布通知；未声明 = 接全部（向后兼容）。"""
+    cfg = parse_config(raw_config)
+    owns = cfg.get("platforms")
+    if isinstance(owns, str):
+        owns = [s.strip() for s in owns.replace("，", ",").split(",") if s.strip()]
+    if not isinstance(owns, list) or not owns:
+        return True
+    return platform in owns
+
+
 async def broadcast_notification(
     event_type: str,
     title: str,
@@ -678,10 +689,12 @@ async def broadcast_notification(
     url: str = "",
     channel_ids: List[int] | None = None,
     webhook_payload: dict | None = None,
+    platform: str = "",
 ) -> List[dict]:
     """查询启用且订阅了该事件的通知渠道，并发推送并记录健康状态与历史；同步桥接已订阅的 Webhook 事件。
 
     当 ``channel_ids`` 非空时，定向推送给指定且已启用的通知渠道（用于监控任务级渠道绑定）。
+    当 ``platform`` 非空时，只推给声明了该平台（或未声明 platforms）的渠道——用于发布通知按平台分流。
     """
     from app.db import get_session
     from app.event_center import emit_event
@@ -722,6 +735,8 @@ async def broadcast_notification(
             selected = [c for c in rows if c.id in wanted_ids]
         else:
             selected = [c for c in rows if channel_accepts_event(c.events, event_type)]
+        if platform:
+            selected = [c for c in selected if _channel_owns_platform(c.config, platform)]
         targets = [
             {
                 "id": c.id,

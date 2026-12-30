@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 
 _log = logging.getLogger("creatorhub.browser.douyin")
 import time
@@ -1246,7 +1247,8 @@ _DIAG_INPUTS = """
 async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id: str,
                                content: str, reply_to_text: str = "", headed: bool = True,
                                settle_ms: int = 1800, timeout_ms: int = 12000,
-                               require_reply: bool = False
+                               require_reply: bool = False,
+                               reply_to_nick: str = ""
                                ) -> Tuple[bool, str]:
     """用账号持久 profile(已含登录态)打开作品页,在评论框输入并发送。
     headed=True:弹真实浏览器窗口(抖音对无头写操作常降级/拦截,有头更稳,且能手动过验证码)。
@@ -1257,7 +1259,7 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
     content = (content or "").strip()
     if not content:
         return False, "空文案"
-    if require_reply and not (reply_to_text or "").strip():
+    if require_reply and not (reply_to_text or "").strip() and not (reply_to_nick or "").strip():
         return False, "缺少目标评论原文，已跳过回复"
     ctx = None
     if headed:
@@ -1296,19 +1298,97 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
             pass
 
         editor = None
-        # 回复模式:先在评论区找到目标评论,点它的「回复」打开内联框
-        if reply_to_text:
+        # 回复模式:在评论区找到目标评论,点它的「回复」打开内联框。
+        # 页面 inner_text 里表情是空白,DB 里的 [玫瑰] 占位对不上 → 归一成
+        # @E 标记(占位符与页面表情节点都变成 @E)再匹配;找不到时先点
+        # 「展开 N 条回复」把折叠回复点开再搜一轮。
+        if reply_to_text or reply_to_nick:
+            def _norm(text: str) -> str:
+                # 只折叠成 @E:DB 占位 [玫瑰] 与页面表情节点(emoji 字符),
+                # 其余文字/数字/空白保留(如「2小时前·浙江」要留着区分)。
+                t = re.sub(r"\[[^\[\]]{1,12}\]", "@E", text or "")
+                t = re.sub(r"[\U0001F300-\U0001FAFF☀-➿️]", "@E", t)
+                return re.sub(r"\s+", "", t)[:40]
+
+            _needle = _norm(reply_to_text)
+            _emoji_count = _needle.count("@E") or 1  # 表情至少得有一个
+            _nick = (reply_to_nick or "").strip()
+
+            async def _find_comment_item():
+                # 一轮:正文 needle 匹配;二轮:评论人昵称匹配(表情节点可能
+                # 是 img/CSS 精灵,inner_text 里根本没有字符,昵称是最稳的锚)
+                for pass_i in range(2):
+                    try:
+                        items = await page.locator('[data-e2e="comment-item"]').all()
+                    except Exception:
+                        return None
+                    for it in items:
+                        try:
+                            txt = _norm(await it.inner_text())
+                        except Exception:
+                            continue
+                        if pass_i == 0:
+                            if (_needle and _needle in txt
+                                    and txt.count("@E") >= _emoji_count):
+                                return it
+                        elif _nick and _nick in txt:
+                            return it
+                return None
+
             try:
-                await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)
-                await human_wait(page, 1200)
-                item = page.locator('[data-e2e="comment-item"]', has_text=reply_to_text[:20]).first
-                if await item.count():
+                for _round in range(2):
+                    await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)
+                    await human_wait(page, 1200)
+                    item = await _find_comment_item()
+                    if item is None:
+                        # 目标可能在折叠回复里:点开「展开 N 条回复」再搜一轮
+                        expander = None
+                        try:
+                            scope = page.locator(
+                                '[data-e2e="comment-item"], [data-e2e="comment-list"]')
+                            for ex in await scope.locator(
+                                    'text=/展开\\s*\\d+\\s*条回复/').all():
+                                expander = ex
+                                break
+                        except Exception:
+                            pass
+                        if expander is None:
+                            continue
+                        try:
+                            await DEFAULT_HUMAN_ENGINE.click_locator(
+                                expander, page=page, timeout=4000)
+                            await human_wait(page, 1000)
+                            continue  # 展开后再搜一轮
+                        except Exception:
+                            break
                     rbtn = item.get_by_text("回复", exact=False).first
                     await DEFAULT_HUMAN_ENGINE.click_locator(rbtn, page=page, timeout=4000)
                     await human_wait(page, 800)
                     editor = page.locator('[contenteditable="true"]').last
-            except Exception:
+                    break
+                else:
+                    # 两轮都没命中:导出评论条目与表情节点属性供对症
+                    try:
+                        diag = await page.evaluate(
+                            """() => {
+                              const out = [];
+                              const items = document.querySelectorAll('[data-e2e="comment-item"]');
+                              items.forEach(it => {
+                                const em = [...it.querySelectorAll('[data-e2e]')]
+                                  .filter(e => /emoji/i.test(e.getAttribute('data-e2e') || ''));
+                                out.push(((it.innerText || '').replace(/\\s+/g, ' ').slice(0, 40))
+                                  + (em.length ? ' [EM:' + em.slice(0,2).map(e => e.getAttribute('data-e2e')).join(',') + ']' : ''));
+                              });
+                              return out.slice(0, 10).join(' || ');
+                            }""")
+                    except Exception:
+                        diag = ""
+                    _log.warning(
+                        "抖音回复未命中目标评论: aweme=%s needle=%s nick=%s 页面上的评论=%s",
+                        aweme_id, _needle, _nick, str(diag)[:400])
+            except Exception as e:
                 editor = None  # 回退到顶层评论框
+                _log.warning("抖音回复定位异常: aweme=%s err=%r", aweme_id, e)
             if editor is None and require_reply:
                 return False, "未找到目标评论回复区，未发送成顶层评论"
 

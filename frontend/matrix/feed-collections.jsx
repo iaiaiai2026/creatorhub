@@ -743,7 +743,7 @@ export function FeedCollectionsCenter({ ctx }) {
 
   const handleRevealLocal = async (work) => {
     try {
-      await matrixApi(`/api/feed-works/${work.id}/reveal`, { method: "POST" });
+      await matrixApi(`/api/feed-works/${work.id}/reveal`, { method: "POST", headers: { "X-CreatorHub-Local-Action": "reveal" } });
     } catch (err) {
       matrixToast(err.message || "无法打开本地目录", "err");
     }

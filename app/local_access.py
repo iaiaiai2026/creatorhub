@@ -1,7 +1,7 @@
 """Lightweight boundaries for a single-user, local-only workbench. No login."""
 from __future__ import annotations
 
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
 from fastapi import Request
@@ -27,6 +27,22 @@ def local_request(request: Request) -> bool:
                 and loopback(request.url.hostname or ""))
 
 
+# Python 的 is_private 不含 100.64/10（Tailscale 所在的 CGNAT 段），显式列出。
+_PRIVATE_NETWORKS = tuple(ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+
+
+def _private_peer(request: Request) -> bool:
+    """lan_access 开启时放行私网/Tailscale peer，挡公网随机流量。"""
+    if not request.client:
+        return False
+    try:
+        address = ip_address(request.client.host)
+    except ValueError:
+        return False
+    return any(address in network for network in _PRIVATE_NETWORKS)
+
+
 def _same_origin(request: Request, value: str) -> bool:
     try:
         origin, target = urlsplit(value), urlsplit(str(request.url))
@@ -43,8 +59,18 @@ def _same_origin(request: Request, value: str) -> bool:
 
 class LocalAccessMiddleware:
     """Protect local data/actions, without users, passwords, sessions or roles."""
-    def __init__(self, app):
+    def __init__(self, app, cfg_getter=None):
         self.app = app
+        self._cfg_getter = cfg_getter
+
+    def _lan_enabled(self) -> bool:
+        if self._cfg_getter is None:
+            return False
+        try:
+            server = getattr(self._cfg_getter(), "server", None)
+            return bool(server and server.lan_access)
+        except Exception:
+            return False
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -55,7 +81,10 @@ class LocalAccessMiddleware:
         api = path == "/api" or path.startswith("/api/")
         error = None
         try:
-            valid_local = local_request(request) and len(request.headers.getlist("host")) == 1
+            valid_local = (
+                (local_request(request)
+                 or (self._lan_enabled() and _private_peer(request)))
+                and len(request.headers.getlist("host")) == 1)
             request.url.port
         except ValueError:
             valid_local = False

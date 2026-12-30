@@ -122,6 +122,52 @@ chmod +x start.sh
 
 基于 **Python 3.10+**、**FastAPI**、**SQLite**、**React 19**、**FFmpeg** 与兼容 Playwright 的浏览器自动化栈（按平台使用系统 Chrome/CDP、[Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)、Fingerprint Chromium 或 **AdsPower Local API**），并支持通过官方 Python SDK 接入本地只读 **MCP Server**。
 
+## 本地定制与升级注意事项（jimmy 实例）
+
+> 以下调优是本地实例加的，**上游升级覆盖 `manager.py` 时容易被丢**。每次升级上游后先对照本节回补，再重启服务验证。
+
+### `app/browser/manager.py` native 分支两条必回补的调优（2026-12-25 回补于 5a5a9b6）
+
+1. **`--window-size` 下限钳制 + `--window-position=0,0`**：
+
+   ```python
+   win_w = min(max(int(identity.viewport_w or 0) or 1600, 1200), 1900)
+   win_h = min(max(int(identity.viewport_h or 0) or 1000, 800), 1040)
+   ```
+
+   没有它，no_viewport 的 Chromium 退回 **800×600 默认窗口**（实测 innerWidth/Height 只有 [776, 488]），抖音编辑页固定底栏的「发布」按钮（`button-dhlUZE primary-cECiOJ fixed-J9O8Yw`）rect x=-56 被挤到左侧栏 `aside.sider-EdbKED` 下面，pointer events 被拦 → 点发布永远 TimeoutError。钳制区间 1200–1900 × 800–1040 是本地验证过的安全范围。
+
+2. **`_EXTERNAL_PROTOCOL_ARGS` 常量 + 使用**（定义在 `_PROXY_WEBRTC_ARGS` 旁）：
+
+   ```python
+   _EXTERNAL_PROTOCOL_ARGS = [
+       "--disable-features=ExternalProtocolDialog",
+       "--disable-external-protocol-dialog",
+   ]
+   ```
+
+   静默 Chromium 的「要打开 xdg-open 吗?」外部协议确认框。**上游升级曾把常量的定义和使用一起丢掉**（第一次只补使用没补定义 → NameError）。该框会抢焦点遮页面导致点击落空。另在浏览器 Profile 的 `Preferences` 里预写 `protocol_handler.excluded_schemes` 白名单（aweme / aweme-lite / douyin / douyin-ec / douyin-light / egernav / snssdk1112 / snssdk1125 / snssdk1128 / snssdk1224 / snssdk1225 / sslocal / toutiao）作双保险。
+
+### 通知渠道按平台分流（2026-12-25 自研）
+
+- 上游产品只有「事件订阅」+「监控任务级渠道绑定」两个路由维度，**发布通知是全局广播**（每个机器人都发所有消息）。
+- 本地自研：渠道 config 加 `platforms` 字段（如 `["douyin"]`），`broadcast_notification(..., platform=...)` 在发送时过滤——声明了 platforms 的渠道只接该平台的发布通知，**未声明的渠道照旧收全部**（主渠道/告警渠道）。
+- 现状：抖音→`douyin`、飞书机器人→`shipinhao`、B站→`bilibili`、油管→`youtube`；CreatorHub 未声明=收全部。
+- 落点：`app/notifier/__init__.py` 的 `_channel_owns_platform` + `broadcast_notification(platform=)`；`app/engine/publish_jobs.py` 三处发布通知传 `platform`。UI 编辑渠道不会丢该字段（merge_config 保留未提交键），但也不能在表单里改，改配置走 DB/API。
+
+### 视频号「声明原创」恢复默认开（2026-12-25）
+
+- 上游重写把原创声明从旧版的**无条件开**（每个视频都跑 `_decl_one`，best-effort）改成**任务选项 `declare_original`（默认关）**；存量任务 `channels_options_json` 全是 `{}` → 声明整步被跳过，新 UI 开关默认也是「不声明」。
+- 本地修复：legacy `{}` 视为 True（UI 显式传值仍以显式为准）；默认开的失败走 best-effort 不挡发布（旧版语义），显式勾选失败才按 mount_strict 处理；`_apply_channels_original` 加 `label:has-text("声明原创")` / `[class*="declare-original"]` 兜底选择器；三处 UI 开关（`pub-sh-original` / `ep-sh-original` / matrix-publish）默认改「勾选声明原创」。
+- 探针实证（/tmp/probe_ch_original.py）：当前视频号 UI 的 `.declare-original-checkbox` 存在且可见（主文档，非 iframe），选择器没坏，坏的是入口默认值。
+
+### 其他本地修复要点（升级后同样要对照检查）
+
+- **抖音封面弹窗**：横/竖双封面没齐时「完成」保持禁用（`class-disabled`，CDP 点得动但 React 忽略）。修复 = 主方向上传后趁弹窗开着点 footer 另一方向按钮补传同一张图，再走 `_confirm_cover_modal()` 等解禁。
+- **视频号原创拦截窗**：加入创作分成计划的账号（如账号7）点「发表」后会弹「声明原创的视频有机会获得广告分成」拦截窗（不再提醒 / 直接发表 / 声明原创）。`_dismiss_original_intercept` 已改文案驱动（优先「声明原创」），且发布等待循环内每轮都收窗。
+- **发布按钮补点**：抖音首点异常后收浮层重定位补点一次；话题联想浮层用宽选择器 + 失焦兜底关闭。
+- **回滚锚**：`git branch local-snapshot`（升级前快照）、tag `frozen-v0.14.1-local`（3e25472）、备份 `/mnt/ai-data/backups/creatorhub-frozen-2026-12-25/`。
+
 ## Star History
 
 <picture>

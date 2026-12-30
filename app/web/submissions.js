@@ -6,7 +6,18 @@
       (/^\/api\/(publish|account-actions|comment-rules|collections|dm\/auto-reply-rules)$/.test(path) ||
        /^\/api\/contents\/\d+\/repost-(xhs|rednote|douyin|shipinhao|kuaishou|tiktok|bilibili|instagram|twitter|facebook|youtube)$/.test(path));
   }
+  // crypto.subtle 只在安全上下文(localhost/https)存在;经 http://192.168.3.208
+  // 访问时是 undefined,退回 FNV-1a,幂等键仍然稳定。
+  function fallbackHash(value) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) {
+      h ^= value.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+  }
   async function fingerprint(value) {
+    if (!crypto.subtle) return fallbackHash(value);
     const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
     return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
   }

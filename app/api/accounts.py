@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import shutil
-import uuid
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -965,64 +964,4 @@ async def keepalive_single_account(account_id: int):
 @router.post("/api/accounts/{account_id}/relogin/start")
 async def relogin_start(account_id: int, scope: str = "auto"):
     """重新登录:更新原账号的登录态(账号是创作者号则走创作中心)。"""
-    if app_runtime.browser is None:
-        raise HTTPException(503, "浏览器未就绪")
-    with get_session() as s:
-        acc = s.get(DouyinAccount, account_id)
-        if not acc:
-            raise HTTPException(404, "账号不存在")
-        platform = acc.platform
-        requested_scope = str(scope or "auto").strip().lower()
-        if requested_scope not in {"auto", "read", "creator"}:
-            raise HTTPException(400, "登录范围取值无效")
-        if platform in ("xhs", "rednote", "kuaishou", "douyin"):
-            if requested_scope != "auto":
-                is_creator = requested_scope == "creator"
-            elif platform == "xhs" and acc.xhs_read_expired != acc.xhs_creator_expired:
-                is_creator = acc.xhs_creator_expired
-            elif platform in ("xhs", "rednote", "kuaishou"):
-                # 小红书、海外小红书与快手主站扫码均可同时支持读取与创作者中心发布，
-                # 仅在账号完全没有主站态（纯创作者登录账号）时，auto 才回落到创作者中心登录。
-                is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state)
-            else:
-                is_creator = bool(acc.creator_storage_state)
-        else:
-            # 其余平台均为单一会话登录，统一走主登录流程以同步更新 storage_state 与 creator_storage_state。
-            is_creator = False
-
-    reused = await login_sessions_service._reuse_or_reject_interactive_login(
-        platform, is_creator, account_id)
-    if reused is not None:
-        reused["login_scope"] = "creator" if is_creator else "read"
-        return reused
-
-    with get_session() as s:
-        acc = s.get(DouyinAccount, account_id)
-        if not acc:
-            raise HTTPException(404, "账号不存在")
-        # 重登会清空旧认证 Cookie；完成扫码校验前账号不应继续显示“正常”。
-        # 小红书仅补创作者登录时保留主站 Cookie，若主站仍有效则无需将整个账号置为 invalid；
-        # 走主站重登时会清空整个 Context 的 Cookie，因此主站与创作者态一并置为待重登。
-        other_scope_available = (
-            platform == "xhs" and is_creator and has_collection_session(acc)
-        )
-        if not other_scope_available:
-            acc.status = "invalid"
-        if platform == "xhs":
-            if is_creator:
-                acc.xhs_creator_expired = True
-            else:
-                acc.xhs_read_expired = True
-                acc.xhs_creator_expired = True
-        acc.login_revision += 1
-        s.add(acc)
-        s.commit()
-    task_id = uuid.uuid4().hex
-    app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
-        status="opening", platform=platform, creator=is_creator,
-        account_id=account_id)
-    asyncio.create_task(login_flows_service._run_login(task_id, creator=is_creator, account_id=account_id,
-                                   platform=platform))
-    return {"task_id": task_id, "status": "opening",
-            "login_scope": "creator" if is_creator else "read",
-            "hint": "已打开浏览器窗口,请扫码重新登录该账号"}
+    return await login_flows_service.start_account_relogin(account_id, scope=scope)

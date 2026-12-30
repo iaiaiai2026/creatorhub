@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "creatorhub": {
+      "command": "/mnt/ai-data/creatorhub/.venv-mcp/bin/python",
+      "args": ["-m", "app.agent.mcp_server"],
+      "cwd": "/mnt/ai-data/creatorhub",
+      "env": {
+        "CREATORHUB_URL": "http://localhost:8000"
+      }
+    }
+  }
+}

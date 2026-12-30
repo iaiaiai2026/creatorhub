@@ -13,6 +13,7 @@ from .agent.config import (
     AgentSettings,
     ConnectionSettings,
     SettingsUpdate as AgentSettingsUpdate,
+    get_fallback_settings,
     get_settings as get_agent_channel_settings,
     list_channels as list_agent_channels,
     save_channel as save_agent_channel,
@@ -547,7 +548,21 @@ def resolve_runtime_ai(
     temperature = cfg.temperature if cfg.temperature is not None else preset.temperature
     language_mode = cfg.language_mode if cfg.language_mode != "auto" else preset.language_mode
 
-    return {
+    # 兜底渠道:主渠道连接拒绝/超时/限流时由 compose.generate 自动改走这里。
+    fallback: dict[str, Any] | None = None
+    fb = get_fallback_settings()
+    if (fb and fb.enabled and fb.base_url and fb.model
+            and fb.base_url.rstrip("/") != str(base_url).rstrip("/")):
+        fallback = {
+            "provider": fb.provider,
+            "base_url": fb.base_url,
+            "api_key": fb.api_key,
+            "api_path_mode": fb.api_path_mode,
+            "model": fb.model,
+            "output_token_parameter": fb.output_token_parameter,
+        }
+
+    result = {
         "provider": provider,
         "base_url": base_url,
         "api_key": api_key,
@@ -569,6 +584,10 @@ def resolve_runtime_ai(
         "rule_prompt": rule_prompt,
         "source_label": source_label,
     }
+    if fallback:
+        result["fallback"] = fallback
+        result["fallback_label"] = fb.display_name or "兜底渠道"
+    return result
 
 
 def make_connection(ai: dict[str, Any]) -> ConnectionSettings:

@@ -426,7 +426,9 @@ async def open_account_browser(
     try:
         await startup_guard.__aenter__()
         startup_entered = True
-        ctx = await app_runtime.browser.open_headed(identity)
+        from app.browser.manager import foreground_display
+        ctx = await app_runtime.browser.open_headed(
+            identity, display=foreground_display())
         if cookies and app_runtime.browser.effective_browser_backend(identity) != "adspower":
             try:
                 # 仅补齐磁盘中缺失的登录 Cookie，绝不用旧数据库快照覆盖浏览器已轮换的新 Cookie；

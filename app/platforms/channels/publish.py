@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -33,6 +34,8 @@ from .._upload_wait import (
 from .options import CHANNELS_LINK_TYPES, normalize_channels_options
 
 log = logging.getLogger("creatorhub.channels")
+
+_DEBUG_DIR = Path("./data/debug")
 
 # 视频号发布入口(实测):统一进入 create 页，视频/图文通过点击左侧「视频」「图文」导航切换。
 CREATE_URL_VIDEO = "https://channels.weixin.qq.com/platform/post/create"
@@ -1268,19 +1271,27 @@ async def _apply_channels_activity(page, activity_name: str, on_stage=None) -> s
     return ""
 
 
-async def _apply_channels_original(page, on_stage=None) -> str:
-    """勾选视频号「声明原创」并确认条款弹窗；成功返回空串，失败返回原因。"""
+async def _apply_channels_original(page, on_stage=None, *, strict: bool = True) -> str:
+    """勾选视频号「声明原创」并确认条款弹窗；成功返回空串，失败返回原因。
+
+    strict=False（默认开的 legacy 任务）时失败一律返回空串走 best-effort，不挡发布；
+    strict=True（UI 显式勾选）时失败返回原因交由 mount_strict 处理。
+    """
     await _notify_stage(on_stage, "正在勾选视频号「声明原创」…")
-    box, frame = await _find_visible_in_frames(page, ('.declare-original-checkbox',))
+    box, frame = await _find_visible_in_frames(page, (
+        '.declare-original-checkbox',
+        'label:has-text("声明原创")',
+        '[class*="declare-original"]',
+    ))
     if box is None or frame is None:
-        return "当前视频号账号或当前作品未显示「声明原创」选项"
+        return "" if not strict else "当前视频号账号或当前作品未显示「声明原创」选项"
 
     try:
         if await box.locator('.ant-checkbox-checked, input:checked').count() > 0:
             return ""
         if await box.locator('.ant-checkbox-disabled, input[disabled]').count() > 0:
             reason = str(await box.inner_text() or "").strip()
-            return f"当前作品不可声明原创：{reason or '选项已禁用'}"
+            return "" if not strict else f"当前作品不可声明原创：{reason or '选项已禁用'}"
     except Exception:
         pass
 
@@ -1326,12 +1337,12 @@ async def _apply_channels_original(page, on_stage=None) -> str:
                 break
         confirm = dlg.locator('button.weui-desktop-btn_primary:has-text("声明原创"), button:has-text("声明原创")').first
         if not (await confirm.count() and await _is_box_visible(confirm)):
-            return "已打开原创声明条款弹窗，但未找到确认按钮"
+            return "" if not strict else "已打开原创声明条款弹窗，但未找到确认按钮"
         await DEFAULT_HUMAN_ENGINE.click_locator(confirm, page=page, timeout=3500)
         await human_wait(page, 700)
 
     if await box.locator('.ant-checkbox-checked, input:checked').count() == 0:
-        return "未能确认「声明原创」勾选状态"
+        return "" if not strict else "未能确认「声明原创」勾选状态"
     log.info("[channels_publish] 已勾选视频号声明原创")
     return ""
 
@@ -1402,7 +1413,11 @@ async def _apply_channels_options(
     link_target = str(opts.get("link_target") or "").strip()
     link_miniapp_name = str(opts.get("link_miniapp_name") or "").strip()
     activity_name = str(opts.get("activity_name") or "").strip()
-    declare_original = bool(opts.get("declare_original"))
+    # 2026-12-25：上游重写把原创声明从「无条件开」改成任务选项（默认关），
+    # 存量任务 channels_options_json 全是 {} → 声明整步被跳过。恢复默认开；
+    # UI 显式传值仍以显式值为准；默认开的失败走 best-effort 不挡发布（旧版语义）。
+    declare_original = bool(opts["declare_original"]) if "declare_original" in opts else True
+    original_explicit = declare_original and "declare_original" in opts
     mark_tag = str(opts.get("mark_tag") or "").strip()
 
     if collection_name:
@@ -1433,11 +1448,14 @@ async def _apply_channels_options(
                 return errors
 
     if declare_original and media_type == "video":
-        err = await _apply_channels_original(page, on_stage=on_stage)
+        err = await _apply_channels_original(page, on_stage=on_stage, strict=original_explicit)
         if err:
-            errors.append(err)
-            if opts.get("mount_strict", True):
-                return errors
+            if original_explicit:
+                errors.append(err)
+                if opts.get("mount_strict", True):
+                    return errors
+            else:
+                log.warning("[channels_publish] 声明原创(默认开)未成功，不挡发布：%s", err)
 
     if mark_tag and media_type == "video":
         err = await _apply_channels_mark_tag(page, mark_tag, on_stage=on_stage)
@@ -1655,6 +1673,45 @@ async def _dismiss_channels_switch_dialog(page) -> None:
                     return
             except Exception:
                 continue
+
+
+async def _dismiss_channels_guides(page) -> None:
+    """关闭外框「我知道了」新手气泡(会盖住表单/底栏按钮)，不碰验证弹窗。"""
+    for frame in page.frames:
+        for sel in (
+            'button:has-text("我知道了")',
+            '.weui-desktop-dialog button:has-text("我知道了")',
+        ):
+            try:
+                loc = frame.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=1500)
+                    await human_wait(page, 300)
+            except Exception:
+                continue
+
+
+async def _dump_channels(page, tag: str) -> str:
+    """失败路径留整页截图+文本快照(对齐抖音 _dump)，便于事后校准选择器。"""
+    try:
+        _DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base = _DEBUG_DIR / f"ch_{tag}_{stamp}"
+        png = str(base.with_suffix(".png"))
+        try:
+            await page.screenshot(path=png, full_page=True)
+        except Exception:
+            png = ""
+        try:
+            txt = await page.inner_text("body")
+        except Exception:
+            txt = ""
+        base.with_suffix(".txt").write_text(f"url: {page.url}\n\n{txt[:4000]}", encoding="utf-8")
+        log.warning("[channels_publish] 已存诊断快照 tag=%s url=%s png=%s", tag, page.url, png)
+        return png
+    except Exception as e:
+        log.warning("[channels_publish] 存快照失败: %r", e)
+        return ""
 
 
 async def _find_channels_cover_dialog(page):
@@ -2051,7 +2108,22 @@ async def _first_text_in_frames(page, selectors) -> str:
 
 
 async def _dismiss_original_intercept(page) -> None:
-    """自动关闭原创声明提示弹窗，避免遮挡后续操作。"""
+    """自动关闭原创声明拦截弹窗，避免遮挡后续操作。
+
+    2026-12-25：账号7 加入创作分成计划后，点「发表」会弹「声明原创的视频有机会获得
+    广告分成」拦截窗（不再提醒/直接发表/声明原创），旧版只按 .no-tip-btn 类名点，
+    类名对不上就没人收窗 → 点发表无回执。改为按文案点：优先「声明原创」（用户指定：
+    声明原创再发表即可），其次「直接发表」「不再提醒」，再退旧类名选择器。"""
+    for label in ("声明原创", "直接发表", "不再提醒"):
+        for frame in page.frames:
+            try:
+                loc = frame.locator(f'button:has-text("{label}")').first
+                if await loc.count() and await loc.is_visible():
+                    await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=1500)
+                    await human_wait(page, 400)
+                    return
+            except Exception:
+                continue
     for frame in page.frames:
         for sel in _NO_TIP_SEL:
             try:
@@ -2185,6 +2257,9 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
         return False, "", "没有可用的本地媒体文件(路径不存在)"
     ch_opts = normalize_channels_options(channels_options)
     short_title = (title or "").strip()[:16]
+    # 视频号短标题不足 6 个字时「发表」按钮一直置灰(2026-12-28 任务#33),用感叹号补足到 6 字
+    if short_title and len(short_title) < 6:
+        short_title = (short_title + "！" * (6 - len(short_title)))[:16]
     tags = [t.strip().lstrip("#") for t in (topics or "").split(",") if t.strip()]
     # 视频号正文:描述 + 话题(标题另填短标题框)
     body = ((desc or "")
@@ -2386,6 +2461,10 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
                 )
 
         await _dismiss_original_intercept(page)
+        # 外框「切换视频号」提示框与「我知道了」气泡会盖在表单/底栏上：
+        # 点发表前统一收掉（此前只有封面流程收切换框，2026-12-25 点发表无回执疑与此相关）。
+        await _dismiss_channels_switch_dialog(page)
+        await _dismiss_channels_guides(page)
         await human_wait(page, 800)
 
         eff_draft = submit_mode["save_as_draft"]
@@ -2412,6 +2491,7 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
                 break
             await human_wait(page, 1000)
         if pub is None:
+            await _dump_channels(page, "no-draft-btn" if eff_draft else "no-publish-btn")
             diag = await _collect_diag(page, "no-draft-btn" if eff_draft else "no-publish-btn")
             extra = f"，最后状态：{btn_tracker.last_label}" if btn_tracker.last_label else ""
             return False, "", (f"上传/填写已完成但等待 {int(round(btn_tracker.elapsed()))} 秒后仍未出现可用的「{action_label}」按钮(可能仍在转码或缺少必填项{extra})。DOM诊断: {diag}")
@@ -2432,6 +2512,8 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
         verify_notified = False
         ok_texts = _DRAFT_OK_TEXTS if eff_draft else _OK_TEXTS
         while asyncio.get_running_loop().time() < poll_deadline:
+            # 点发表后原创拦截窗可能才弹出：循环内持续收窗，否则它盖住底栏导致无回执
+            await _dismiss_original_intercept(page)
             if channels_state["accepted"]:
                 ok = True
                 break
@@ -2463,6 +2545,7 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
                 channels_state["verify_hint"] = channels_state["verify_hint"] or check_msg
                 log.warning("[channels_publish] check-dialog: %s", check_msg)
             if channels_state["rejected"] and not verify_notified and not channels_state["verify_hint"]:
+                await _dump_channels(page, "rejected")
                 diag = await _collect_diag(page, "rejected")
                 error = (f"write_uncertain:视频号返回{action_label}异常({channels_state['rejected']})，"
                          f"请到视频号助手确认状态。DOM诊断: {diag}")
@@ -2476,6 +2559,7 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
             else:
                 result_url = current if ("postlist" in current.lower() or "/post/list" in current.lower()) else MANAGE_URL
         elif not error:
+            await _dump_channels(page, "no-success")
             diag = await _collect_diag(page, "no-success")
             hint = channels_state["verify_hint"] or "可能要求封面/实名/扫码或过脸验证"
             error = (f"write_uncertain:已点{action_label}但未确认成功({hint})，请先到视频号助手核对(系统不会自动重发)。"

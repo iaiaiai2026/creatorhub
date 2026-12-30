@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -203,6 +204,59 @@ def read_server_defaults() -> tuple[str, int]:
     return host, port
 
 
+def free_port(port: int) -> None:
+    """启动前清理仍占着目标端口的残留进程（crash-loop 重启时常见）。
+
+    仅 Linux + ss 可用时生效；SIGTERM 后最多等 5 秒，仍不退再 SIGKILL。
+    解析不出进程或 ss 不可用则静默跳过，交给 uvicorn 自己报错。
+    """
+    if os.name != "posix":
+        return
+    try:
+        output = subprocess.run(
+            ["ss", "-ltnp"], capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return
+    pids: set[int] = set()
+    for line in output.splitlines():
+        if f":{port} " not in line and not line.rstrip().endswith(f":{port}"):
+            continue
+        for pid in re.findall(r"pid=(\d+)", line):
+            pid_int = int(pid)
+            if pid_int != os.getpid():
+                pids.add(pid_int)
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            continue
+    log(f"端口 {port} 被占用（PID {sorted(pids)}），已发送 SIGTERM 清理")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if all(_pid_gone(pid) for pid in pids):
+            return
+        time.sleep(0.2)
+    for pid in pids:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+        log(f"PID {pid} 未响应 SIGTERM，已 SIGKILL")
+
+
+def _pid_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return True
+    return False
+
+
 def browser_url(host: str, port: int) -> str:
     public_hosts = {"0.0.0.0", "::", "[::]"}
     browser_host = "127.0.0.1" if host in public_hosts else host
@@ -266,6 +320,7 @@ def start(
     if reload:
         command.append("--reload")
 
+    free_port(selected_port)
     log(f"启动中，按 Ctrl+C 停止；访问地址：{url}（日志保存于 logs/app.log 与 logs/error.log）")
     run(command)
 

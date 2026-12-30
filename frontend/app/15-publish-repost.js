@@ -966,7 +966,7 @@ async function editPublish(id, fromQueue = null) {
             <option value="内容包含营销广告">内容包含营销广告</option>
           </select></div>
         <div class="publish-permission"><label class="field" for="ep-sh-original">声明原创</label>
-          <select id="ep-sh-original"><option value="0">不声明</option><option value="1">勾选声明原创</option></select></div>
+          <select id="ep-sh-original"><option value="1">勾选声明原创</option><option value="0">不声明</option></select></div>
         <div class="publish-permission"><label class="field" for="ep-sh-mount-policy">挂载失败策略</label>
           <select id="ep-sh-mount-policy">
             <option value="strict">严格拦截（推荐）</option>
@@ -1033,7 +1033,7 @@ async function editPublish(id, fromQueue = null) {
       syncEpSh();
     }
     if ($("ep-sh-mark-tag")) $("ep-sh-mark-tag").value = curSh.mark_tag || "";
-    if ($("ep-sh-original")) $("ep-sh-original").value = curSh.declare_original ? "1" : "0";
+    if ($("ep-sh-original")) $("ep-sh-original").value = curSh.declare_original === false ? "0" : "1";
     if ($("ep-sh-mount-policy")) $("ep-sh-mount-policy").value = curShPolicy;
     const epCoverInput = $("ep-cover-file");
     const epCoverImg = $("ep-cover-img");

@@ -33,6 +33,7 @@ from . import growth_watches
 from . import reports
 from . import comments
 from . import danmaku
+from . import danmaku_tasks
 from . import publishing
 from . import published_notes
 from . import comment_rules
@@ -142,6 +143,7 @@ def register_routes(app: FastAPI) -> None:
     app.include_router(reports.router)
     app.include_router(comments.router)
     app.include_router(danmaku.router)
+    app.include_router(danmaku_tasks.router)
     app.include_router(publishing.router)
     app.include_router(published_notes.router)
     app.include_router(comment_rules.router)

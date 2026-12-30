@@ -43,7 +43,7 @@ export function MatrixBatchPublisher({ ctx }) {
         link_target: "",
         link_miniapp_name: "",
         activity_name: "",
-        declare_original: false,
+        declare_original: true,
         mark_tag: "",
         mount_strict: true,
         fallback_draft_on_mount_fail: false,

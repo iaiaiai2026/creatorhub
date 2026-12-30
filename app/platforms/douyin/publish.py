@@ -367,13 +367,34 @@ async def _wait_upload_complete(page, timeout_ms: int, on_stage=None,
         await human_wait(page, 1200)
 
 
+# 话题/好友联想浮层的候选容器类名（抖音改版频繁，逐个兜底）
+_MENTION_SUGG_SELS = (
+    'div.mention-suggest-mount-dom',
+    'div[class*="mention-suggest"]',
+    'div[class*="topic-suggest"]',
+    'div[class*="suggest-panel"]',
+    'div[class*="editor-kit"][class*="suggest"]',
+)
+
+
 async def _dismiss_mention_suggest(page) -> None:
-    """输入含 # 话题后通过真实键盘 Escape 尝试收起联想浮层（不使用合成 JS blur）。"""
+    """输入含 # 话题后收起联想浮层（不使用合成 JS blur）。
+    先键盘 Escape；浮层类名改版盖不住时改点标题输入框让编辑器失焦收起，
+    避免浮层残留挡住底栏「发布」按钮（2026-12-25 clickfail 根因）。"""
+    sel = ", ".join(_MENTION_SUGG_SELS)
     try:
-        sug = page.locator('div.mention-suggest-mount-dom, div[class*="mention-suggest"]').first
-        if await sug.count() and await sug.is_visible():
-            await page.keyboard.press("Escape")
-            await human_wait(page, 220)
+        sug = page.locator(sel).first
+        if not (await sug.count() and await sug.is_visible()):
+            return
+        await page.keyboard.press("Escape")
+        await human_wait(page, 220)
+        sug = page.locator(sel).first
+        if not (await sug.count() and await sug.is_visible()):
+            return
+        title = page.locator(_TITLE_SEL[0]).first
+        if await title.count() and await title.is_visible():
+            await title.click(timeout=2000)
+            await human_wait(page, 250)
     except Exception:
         pass
 
@@ -455,6 +476,31 @@ async def _find_douyin_cover_modal(page):
     return None
 
 
+async def _cover_confirm_enabled(page) -> bool:
+    """封面弹窗「完成/确定」是否已解禁——横/竖双封面齐了才解禁。"""
+    try:
+        modal = await _find_douyin_cover_modal(page)
+        if modal is None:
+            return False
+        fin = modal.locator('button:has-text("完成"), button:has-text("确定"), button:has-text("确认")').first
+        if not await fin.count():
+            return False
+        cls = str(await fin.get_attribute("class") or "").lower()
+        if (await fin.get_attribute("disabled")) is not None or "disabled" in cls:
+            return False
+        return bool(await fin.is_enabled())
+    except Exception:
+        return False
+
+
+async def _wait_cover_confirm_enabled(page, timeout_ms: int = 6000) -> bool:
+    for _ in range(max(1, timeout_ms // 500)):
+        if await _cover_confirm_enabled(page):
+            return True
+        await human_wait(page, 500)
+    return False
+
+
 async def _apply_douyin_cover(page, cover_path: str, fc_state: dict, on_stage=None) -> str:
     """上传抖音视频自定义封面并确认保存，精准避开 AI 参考图槽位并等待「完成」解禁。"""
     try:
@@ -492,7 +538,7 @@ async def _apply_douyin_cover(page, cover_path: str, fc_state: dict, on_stage=No
                 continue
         return False
 
-    async def _apply_one_orientation(orient_tab: str) -> str:
+    async def _upload_cover_orientation(orient_tab: str) -> str:
         fc_state["handled"] = 0
         modal = await _find_douyin_cover_modal(page)
         if modal is None:
@@ -589,7 +635,9 @@ async def _apply_douyin_cover(page, cover_path: str, fc_state: dict, on_stage=No
 
         if not uploaded:
             return "已打开抖音封面编辑弹窗，但未找到封面图片上传控件"
+        return ""
 
+    async def _confirm_cover_modal() -> str:
         # 等待图片加载且「完成」按钮解除禁用态（semi-button-disabled）
         await human_wait(page, 1800)
         for _ in range(25):
@@ -652,23 +700,68 @@ async def _apply_douyin_cover(page, cover_path: str, fc_state: dict, on_stage=No
         await _dismiss_guides(page)
         await human_wait(page, 600)
 
-        # 优先设置与主信息流匹配的方向（默认竖封面 3:4；横版图片优先横封面 4:3，若页面有竖封面槽位再独立开窗补齐）
+        # 优先设置与主信息流匹配的方向（默认竖封面 3:4；横版图片优先横封面 4:3）
         primary_tab = "设置横封面" if (cov_w > cov_h > 0) else "设置竖封面"
-        err = await _apply_one_orientation(primary_tab)
+        other_tab = "设置竖封面" if primary_tab == "设置横封面" else "设置横封面"
+        err = await _upload_cover_orientation(primary_tab)
         if err:
             return err
-        # 若优先设置了横封面，再独立开窗补齐主信息流展示的「设置竖封面」（best-effort，不影响主封面成功）
-        if primary_tab == "设置横封面":
-            await human_wait(page, 800)
-            sec_err = await _apply_one_orientation("设置竖封面")
-            if sec_err:
-                _log(f"补设抖音竖封面未完全命中(已保留横封面): {sec_err}")
-                try:
-                    if await _find_douyin_cover_modal(page) is not None:
-                        await page.keyboard.press("Escape")
-                        await human_wait(page, 300)
-                except Exception:
-                    pass
+        # 新版抖音封面弹窗在横/竖双封面没齐时「完成」保持禁用：趁弹窗还开着把另一方向
+        # 也补上（同一张封面图，编辑器各自裁剪），否则确认循环点「完成」永远关不掉弹窗。
+        try:
+            modal = await _find_douyin_cover_modal(page)
+            if modal is not None:
+                obtn = modal.locator(f'button:text-is("{other_tab}")').first
+                if await obtn.count() and await obtn.is_visible():
+                    await DEFAULT_HUMAN_ENGINE.click_locator(obtn, page=page, timeout=2500)
+                    await human_wait(page, 800)
+                    sec_err = await _upload_cover_orientation(other_tab)
+                    if sec_err:
+                        _log(f"补设另一方向封面未完全命中(继续确认主方向): {sec_err}")
+                    elif not await _wait_cover_confirm_enabled(page, 6000):
+                        # 注入可能落在切 Tab 后已脱落的旧 input 上，另一方向封面没真正挂上
+                        # （「完成」仍禁用）：改走 filechooser 链路补图——点弹窗里可见的
+                        # 上传槽，fc_guard 会自动注入封面文件。
+                        _log("另一方向封面未挂上(「完成」仍禁用)，改点上传按钮补传")
+                        for attempt in range(2):
+                            m2 = await _find_douyin_cover_modal(page)
+                            if m2 is None:
+                                break
+                            hit = False
+                            for sel in (
+                                '.semi-upload-drag-area-main-text',
+                                ':text-is("上传封面")',
+                                ':text-is("点击上传")',
+                            ):
+                                try:
+                                    up = m2.locator(sel).first
+                                    if await up.count() and await up.is_visible():
+                                        await DEFAULT_HUMAN_ENGINE.click_locator(up, page=page, timeout=2500)
+                                        hit = True
+                                        break
+                                except Exception:
+                                    continue
+                            if not hit:
+                                break
+                            if await _wait_cover_confirm_enabled(page, 8000):
+                                _log(f"另一方向封面经上传按钮补传成功(第{attempt + 1}次)")
+                                break
+                    if not await _wait_cover_confirm_enabled(page, 3000):
+                        # 另一方向始终没挂上：回主方向 tab 继续确认，至少弹窗状态与主封面一致
+                        try:
+                            m2 = await _find_douyin_cover_modal(page)
+                            if m2 is not None:
+                                b2 = m2.locator(f'button:text-is("{primary_tab}")').first
+                                if await b2.count() and await b2.is_visible():
+                                    await DEFAULT_HUMAN_ENGINE.click_locator(b2, page=page, timeout=2500)
+                                    await human_wait(page, 500)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        cerr = await _confirm_cover_modal()
+        if cerr:
+            return cerr
         _log("已完成抖音自定义视频封面设置")
         return ""
     except Exception as exc:
@@ -1130,10 +1223,29 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
             await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=5000)
             _log(f"已点击{action_label}按钮")
             await _notify_stage(on_stage, f"已点击「{action_label}」，等待抖音确认…")
-        except Exception:
-            await _dump(page, "clickfail")
-            return False, "", (f"write_uncertain:{action_label}按钮点击状态未知(可能已被触发或被弹层遮挡)，"
-                               "请先到抖音创作平台核对，系统不会自动重发。")
+        except Exception as click_exc:
+            # 首点被弹层(话题联想/引导气泡)吞掉：收浮层后重定位补点一次，
+            # 仍失败才标 write_uncertain（旧版靠文本选择器兜底点击，这里对齐该行为）。
+            _log(f"首点{action_label}异常({click_exc!r})，收浮层后补点一次")
+            await _dismiss_guides(page)
+            await _dismiss_mention_suggest(page)
+            await human_wait(page, 400)
+            btn = await _primary_publish_button(page, save_as_draft=save_as_draft)
+            retried = False
+            if btn is not None:
+                try:
+                    await DEFAULT_HUMAN_ENGINE.scroll_to_locator(btn, page=page, timeout=3000)
+                    await DEFAULT_HUMAN_ENGINE.pause(0.35, 0.85)
+                    await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=5000)
+                    retried = True
+                    _log(f"已补点{action_label}按钮")
+                    await _notify_stage(on_stage, f"已补点「{action_label}」，等待抖音确认…")
+                except Exception:
+                    retried = False
+            if not retried:
+                await _dump(page, "clickfail")
+                return False, "", (f"write_uncertain:{action_label}按钮点击状态未知(可能已被触发或被弹层遮挡)，"
+                                   "请先到抖音创作平台核对，系统不会自动重发。")
 
         # 成功判定 + 风控验证等待:必须依赖服务端响应、页面真实跳转 /content/manage(/publish-result)，
         # 或严格成功文案+管理页实查，绝不单靠页面宽泛文本("已发布/审核中")假阳性结束。
