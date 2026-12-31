@@ -292,6 +292,7 @@ def _publish_dict(t: PublishTask) -> dict:
         "scheduled_at": (utc_iso(t.scheduled_at) if t.scheduled_at_is_utc
                          else t.scheduled_at.isoformat() if t.scheduled_at else None),
         "schedule_needs_confirmation": bool(t.scheduled_at and not t.scheduled_at_is_utc),
+        "platform_scheduled_at": utc_iso(getattr(t, "platform_scheduled_at", None)),
         "next_allowed_at": utc_iso(t.next_allowed_at),
         "blocked_reason": t.blocked_reason,
         "blocked_signal": getattr(t, "blocked_signal", "") or "",
@@ -490,8 +491,7 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
     try:
         base = metadata_service._parse_when(body.scheduled_at, zone)
         when = (base or now) + timedelta(minutes=delay_minutes) if delay_minutes else base
-        if when and when <= now:
-            issue("排期", "预约时间已过，请重新选择时间或清空预约", warn=draft)
+        # 过去时间不再拒绝:等同「尽快发」,引擎走本地路径立即处理。
     except (HTTPException, ValueError, OverflowError) as exc:
         issue("排期", exc.detail if isinstance(exc, HTTPException) else exc)
 

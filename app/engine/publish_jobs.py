@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 import asyncio
@@ -43,6 +43,14 @@ from app.platforms.xhs import publish_xhs
 from app.progress_hub import progress_hub
 from app.risk import OperationKind, RiskCategory
 from app.transport_matrix import resolve_transport
+
+
+# 各平台定时发布的最远预约窗口(天);窗口外的任务回退本地闹钟路径。
+# 小红书平台定时窗口短,保守 3 天。
+PLATFORM_RESERVE_WINDOW_DAYS = {
+    "douyin": 10, "kuaishou": 10, "bilibili": 10,
+    "shipinhao": 10, "youtube": 10, "xhs": 3,
+}
 
 
 class PublishJobMixin:
@@ -313,6 +321,24 @@ class PublishJobMixin:
         if not loop.is_closed():
             loop.create_task(self._process_publish())
 
+    @staticmethod
+    def _reserve_eligible(row, now: datetime) -> bool:
+        """pending 任务的预约时间落在平台定时窗口内(未来、≤窗口、publish 动作)。"""
+        window = PLATFORM_RESERVE_WINDOW_DAYS.get(str(row.platform or ""))
+        if window is None:
+            return False
+        if not row.scheduled_at or not row.scheduled_at_is_utc:
+            return False
+        if row.scheduled_at <= now:
+            return False
+        if row.scheduled_at - now > timedelta(days=window):
+            return False
+        if str(getattr(row, "publish_action", "publish") or "publish").strip().lower() != "publish":
+            return False
+        if row.next_allowed_at and row.next_allowed_at > now:
+            return False
+        return True
+
     async def _process_publish(self):
         worker = getattr(self, "_publish_worker_task", None)
         if worker is not None and not worker.done():
@@ -332,6 +358,9 @@ class PublishJobMixin:
                     s.add(t)
                     continue
                 if self._task_due(t, now):
+                    due.append((t.id, t.account_id))
+                elif self._reserve_eligible(t, now):
+                    # 预约窗口内:立即提交平台定时发布,不再等本地闹钟
                     due.append((t.id, t.account_id))
             s.commit()
         if not due:
@@ -602,6 +631,14 @@ class PublishJobMixin:
                 cover_path = str(bili_options.get("cover") or "").strip()
             platform = t.platform
             files = _loads_list(t.media_json)
+            # 平台侧预约:预约时间落在平台定时窗口内时,把时间交给平台定时控件,
+            # 平台到点自动发;控件驱动失败则平台侧自行回退立即发布。
+            platform_schedule_at = (
+                t.scheduled_at
+                if self._reserve_eligible(t, datetime.utcnow())
+                and not save_to_platform_draft
+                else None
+            )
             t.status = "publishing"; t.error = ""
             self._clear_row_block(t)
             s.add(t); s.commit()
@@ -635,7 +672,8 @@ class PublishJobMixin:
                 self.browser, identity, state, media_type, title, desc, files,
                 topics=topics, headed=True, visibility=visibility,
                 allow_save=allow_save, cover_path=cover_path,
-                save_as_draft=save_to_platform_draft)
+                save_as_draft=save_to_platform_draft,
+                platform_schedule_at=platform_schedule_at)
 
         if platform == "shipinhao":
             # 视频号发布:登录态在该账号持久 profile 里,走浏览器自动化(wujie shadowRoot)
@@ -649,7 +687,8 @@ class PublishJobMixin:
                 self.browser, identity, state, media_type, title, desc, files,
                 topics=topics, headed=True, location=location,
                 cover_path=cover_path, save_as_draft=save_to_platform_draft,
-                channels_options=channels_options)
+                channels_options=channels_options,
+                platform_schedule_at=platform_schedule_at)
 
         if platform == "douyin":
             # 抖音浏览器发布:登录态在该账号持久 profile 里
@@ -663,7 +702,8 @@ class PublishJobMixin:
                 self.browser, identity, state, media_type, title, desc, files,
                 topics=topics, visibility=visibility,
                 allow_save=allow_save, cover_path=cover_path,
-                save_as_draft=save_to_platform_draft, headed=True)
+                save_as_draft=save_to_platform_draft, headed=True,
+                platform_schedule_at=platform_schedule_at)
 
         if platform == "tiktok":
             if not state:
@@ -689,7 +729,7 @@ class PublishJobMixin:
                 topics=topics, visibility=visibility,
                 allow_comment=allow_comment, cover_path=cover_path,
                 save_as_draft=save_to_platform_draft, bili_options=bili_options,
-                headed=True)
+                headed=True, platform_schedule_at=platform_schedule_at)
 
         if platform == "rednote":
             if not state:
@@ -764,7 +804,8 @@ class PublishJobMixin:
                 media_type=media_type, files=files, title=title, desc=desc,
                 topics=topics, visibility=visibility,
                 cover_path=cover_path, save_as_draft=save_to_platform_draft,
-                yt_options=yt_options, headed=True, channel="browser")
+                yt_options=yt_options, headed=True, channel="browser",
+                platform_schedule_at=platform_schedule_at)
 
         if not state and not is_adspower:
             return await self._finish_publish(
@@ -780,6 +821,7 @@ class PublishJobMixin:
             visibility=visibility, cover_path=cover_path,
             save_as_draft=save_to_platform_draft,
             preserve_error=True, channel=xhs_mode,
+            platform_schedule_at=platform_schedule_at,
             cancel_message="write_uncertain:发布已中断，结果需到平台核对")
 
     def get_publish_stage(self, task_id: int) -> str:
@@ -808,6 +850,7 @@ class PublishJobMixin:
                  "twitter": "Twitter", "facebook": "Facebook", "youtube": "YouTube",
                  "xhs": "小红书"}.get(platform, platform)
         call_kwargs = dict(kwargs)
+        reserved: list[bool] = []
         upload_timeout = max(
             120,
             int(getattr(self.cfg.engine, "publish_upload_timeout_seconds", 900) or 900),
@@ -823,6 +866,8 @@ class PublishJobMixin:
                 "upload_timeout_seconds" in params or has_varkw
             ):
                 call_kwargs["upload_timeout_seconds"] = upload_timeout
+            if "on_reserved" in params or has_varkw:
+                call_kwargs["on_reserved"] = lambda: reserved.append(True)
         except Exception:
             pass
         default_channel = "api" if channel in {"api", "hybrid"} else "browser"
@@ -845,9 +890,11 @@ class PublishJobMixin:
             ok, url, err = False, "", f"发布异常: {e!r}"
         finally:
             self._set_publish_stage(task_id, "")
-        return await self._finish_publish(task_id, ok, url, err, platform=platform)
+        return await self._finish_publish(task_id, ok, url, err, platform=platform,
+                                          reserved=bool(reserved))
 
-    async def _finish_publish(self, task_id, ok, url, err, platform="xhs") -> dict:
+    async def _finish_publish(self, task_id, ok, url, err, platform="xhs",
+                              reserved: bool = False) -> dict:
         platform_error = err
         # Keep structured failures through risk classification, then persist
         # and return only text (never exception objects or raw response data).
@@ -871,13 +918,20 @@ class PublishJobMixin:
                     account_id, OperationKind.PUBLISH, platform_error)
         is_platform_draft = False
         task_title = ""
+        reserved_at = None
         with get_session() as s:
             t = s.get(PublishTask, task_id)
             if t:
                 account_id = t.account_id
                 task_title = (t.title or t.desc or "").strip()[:40]
                 is_platform_draft = (str(getattr(t, "publish_action", "publish") or "publish").strip().lower() == "draft")
-                if ok:
+                if ok and reserved:
+                    # 平台侧预约成功:提交即完成引擎侧职责,平台到点自动发布。
+                    # done_at 保持 None —— result_url 后续对账再回填(v1 不做)。
+                    t.status = "platform_reserved"
+                    t.platform_scheduled_at = t.scheduled_at
+                    reserved_at = t.scheduled_at
+                elif ok:
                     t.status = "done"
                     t.done_at = datetime.utcnow()
                 elif uncertain:
@@ -938,7 +992,8 @@ class PublishJobMixin:
             else "blocked" if (failure and failure.controlled and failure.category in {RiskCategory.RISK, RiskCategory.NETWORK, RiskCategory.AUTH})
             else "failed"
         )
-        ok_stage = "已保存至平台草稿箱" if is_platform_draft else "发布成功"
+        ok_stage = ("平台已预约" if reserved
+                    else "已保存至平台草稿箱" if is_platform_draft else "发布成功")
         fail_stage = "暂存草稿失败" if is_platform_draft else "发布失败"
         self._emit_publish_progress(
             task_id,
@@ -949,7 +1004,9 @@ class PublishJobMixin:
             error="" if ok else err[:400],
             immediate=True,
         )
-        if ok:
+        if ok and reserved:
+            log.info("预约任务 #%s(%s, 账号#%s) 已预约到平台，将于 %s 发布", task_id, platform, account_id or "-", reserved_at or "-")
+        elif ok:
             log.info("%s任务 #%s(%s, 账号#%s) 已完成%s", "平台草稿" if is_platform_draft else "发布", task_id, platform, account_id or "-", f": {url}" if url else "")
         else:
             log.warning("%s任务 #%s(%s, 账号#%s) 未完成: %s", "平台草稿" if is_platform_draft else "发布", task_id, platform, account_id or "-", err[:300])
@@ -965,7 +1022,16 @@ class PublishJobMixin:
                     summary_lines.append(f"作品：{task_title}")
                 if url:
                     summary_lines.append(f"链接：{url}")
-                if is_platform_draft:
+                if reserved:
+                    summary_lines.append(
+                        f"已预约到平台，将于 {reserved_at} (UTC) 发布" if reserved_at else "已预约到平台定时发布"
+                    )
+                    body_text = "\n".join(summary_lines)
+                    await broadcast_notification(
+                        "publish_ok", f"{pname}已预约定时发布", body_text,
+                        level="success", url=url or "", platform=platform,
+                    )
+                elif is_platform_draft:
                     body_text = "\n".join(summary_lines) or "已保存一条作品到平台草稿箱"
                     await broadcast_notification(
                         "publish_ok", f"{pname}已存平台草稿", body_text,

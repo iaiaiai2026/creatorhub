@@ -12,7 +12,7 @@ import logging
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable, List, Tuple
+from typing import Awaitable, Callable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from ...browser.human_interaction import (
@@ -80,6 +80,8 @@ _UPLOAD_ERR_SEL = (
 _UPLOAD_ERR_KW = ("上传失败", "转码失败", "超过限制", "格式不支持")
 _SUCCESS_KW = ("发布成功", "作品发布成功", "投稿成功", "提交成功", "审核中")
 _DRAFT_SUCCESS_KW = ("草稿保存成功", "已存入草稿箱", "已保存至草稿箱", "暂存成功", "保存草稿成功", "保存成功")
+_SCHEDULE_SUCCESS_KW = ("定时发布成功", "预约成功", "已加入定时发布", "定时发表成功", "定时发布已生效")
+_SCHEDULE_HINT_KW = ("距离定时发布", "定时发布中", "已预约")
 _VERIFY_KW = ("安全验证", "扫码验证", "短信验证", "验证码", "拖动滑块", "身份验证")
 _COVER_TRIGGER_SEL = (
     'div[class*="_cover-full-editor_"]',
@@ -256,8 +258,11 @@ _QR_MODAL_CLOSE_SEL = (
 
 
 # 穿透 shadow DOM 找弹窗 ×:取「扫码验证」文本节点 → 向上找弹窗容器(宽 >260px
-# 且含右上角空白区的祖先) → 点容器右上角内侧的候选元素(优先 cursor:pointer)。
-_JS_CLOSE_QR_MODAL = r"""() => {
+# 且含右上角空白区的祖先) → 取容器右上角内侧的候选元素(优先 cursor:pointer)。
+# 返回 × 元素本身(或 null),由调用方用真实鼠标点击——只返回元素不返回字符串,
+# 因为此前 return 里引用 for 循环块级作用域的 cx/cy 必抛 ReferenceError,
+# 点击后的关闭检查被异常跳过,弹窗关没关掉无从验证。
+_JS_FIND_QR_X = r"""() => {
     const walk = (root, acc) => {
         for (const el of root.querySelectorAll('*')) {
             acc.push(el);
@@ -271,7 +276,7 @@ _JS_CLOSE_QR_MODAL = r"""() => {
         if (!(el.textContent || '').includes('扫码验证')) continue;
         if (!el.children.length || !title) title = el;
     }
-    if (!title) return 'no-title';
+    if (!title) return null;
     // 弹窗容器:标题的任何祖先,宽度接近弹窗(~320px)且顶边在标题之上
     let container = null;
     for (const el of all) {
@@ -306,20 +311,7 @@ _JS_CLOSE_QR_MODAL = r"""() => {
         if (el.tagName === 'SVG' || el.tagName === 'PATH' || el.tagName === 'I') score -= 10;
         if (score < bestScore) { bestScore = score; best = el; }
     }
-    if (!best) return 'no-x';
-    best.click();
-    for (const type of ['pointerdown', 'mousedown', 'pointerup',
-                        'mouseup', 'click']) {
-        try {
-            best.dispatchEvent(new MouseEvent(type,
-                { bubbles: true, cancelable: true }));
-        } catch (e) { /* MouseEvent 缺 constructor 时忽略 */ }
-    }
-    const tr = title.getBoundingClientRect();
-    return 'clicked:' + best.tagName
-         + ' cls=' + String(best.className || '').slice(0, 36)
-         + ' @' + Math.round(cx) + ',' + Math.round(cy)
-         + ' title@' + Math.round(tr.x) + ',' + Math.round(tr.y);
+    return best || null;
 }"""
 
 
@@ -378,18 +370,30 @@ async def _clear_verify_modal(page, *, wait_scan_seconds: float = 150.0,
     except Exception:
         pass
     # 该弹窗渲染在 shadow DOM 里且 × 无 close 类名,上面的选择器都够不着;
-    # 用 JS 穿透 shadow root:找「扫码验证」标题 → 上溯弹窗容器 → 点右上角角内元素。
+    # 用 JS 穿透 shadow root:找「扫码验证」标题 → 上溯弹窗容器 → 定位右上角 ×。
     # 弹窗标题可能渲染在 passport 子 frame 而 × 挂在父文档(或反之)——
     # 逐个 target(主文档+全部子 frame)都跑一遍,任一关掉弹窗即成功。
+    # 拿到 × 元素后用真实鼠标按它中心(force 跳过遮挡检查):该弹窗遮罩不响应
+    # 点击外部也不响应 Escape,只有 × 能关;纯 DOM .click() 曾打过空炮。
     for target in (page, *page.frames):
         try:
-            js_result = await target.evaluate(_JS_CLOSE_QR_MODAL)
-            _log(f"扫码弹窗 JS 关闭: {js_result!r} frame={getattr(target,'url','')[:60]}")
+            handle = await target.evaluate_handle(_JS_FIND_QR_X)
+            el = handle.as_element()
+            if el is None:
+                _log(f"扫码弹窗 JS 未定位到 ×: frame={getattr(target,'url','')[:60]}")
+                continue
+            tag = await el.evaluate("e => e.tagName")
+            cls = await el.evaluate("e => String(e.className || '').slice(0, 36)")
+            await el.click(force=True, timeout=2000)
+            _log(f"扫码弹窗 × 实体点击: tag={tag} cls={cls} "
+                 f"frame={getattr(target,'url','')[:60]}")
             await human_wait(page, 600)
             if await _qr_modal_target(page) is None:
                 return True
         except Exception as exc:
-            _log(f"扫码弹窗 JS 关闭异常: {exc!r}")
+            _log(f"扫码弹窗 × 实体点击异常: {exc!r}")
+    if await _qr_modal_target(page) is None:
+        return True
     # 弹窗卡片整体渲染为 passport iframe:× 无论挂在父文档还是 iframe 自身容器里,
     # 都落在 iframe 右上角内侧 —— 逐个 iframe 元素按坐标点其右上角兜底。
     for frame in page.frames:
@@ -1028,6 +1032,60 @@ async def _choose_visibility(page, visibility: str) -> bool:
     return False
 
 
+async def _apply_schedule(page, schedule_at: datetime) -> bool:
+    """Best-effort 驱动「定时发布」控件；失败返回 False 由调用方回退立即发布。"""
+    when = schedule_at.strftime("%Y-%m-%d %H:%M")
+    try:
+        candidates = page.locator(
+            'label, [role="radio"], [class*="radio"], [class*="checkbox"], span, div'
+        )
+        count = await candidates.count()
+        clicked = False
+        for index in range(min(count, 60)):
+            candidate = candidates.nth(index)
+            try:
+                if not await candidate.is_visible():
+                    continue
+                text = ((await candidate.inner_text()) or "").strip()
+            except Exception:
+                continue
+            if "定时发布" in text and len(text) <= 20:
+                await candidate.scroll_into_view_if_needed(timeout=2000)
+                await candidate.click(timeout=3000)
+                clicked = True
+                break
+        if not clicked:
+            _log("未找到「定时发布」控件，回退立即发布")
+            return False
+        filled = False
+        for selector in (
+            'input[placeholder*="时间"]',
+            'input[placeholder*="日期"]',
+            'input[class*="date"]',
+            'input[class*="time"]',
+            '.semi-date-picker input',
+            'input[placeholder*="选择"]',
+        ):
+            try:
+                loc = page.locator(selector)
+                if await loc.count() == 0:
+                    continue
+                target = loc.first
+                await target.click(timeout=3000)
+                await target.fill(when, timeout=3000)
+                await target.press("Enter", timeout=2000)
+                filled = True
+                break
+            except Exception:
+                continue
+        if not filled:
+            _log("定时发布时间控件未能填写，回退立即发布")
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _is_kuaishou_submit_path(path: str) -> bool:
     """Match both Kuaishou atlas (``/publish/submit``) and video (``/v2/video/pc/submit``) POSTs."""
     path_l = str(path or "").lower()
@@ -1047,8 +1105,14 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
                            cover_path: str = "", save_as_draft: bool = False,
                            on_submit: Callable[[], object | Awaitable[object]] | None = None,
                            on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+                           on_reserved: Callable[[], object | Awaitable[object]] | None = None,
+                           platform_schedule_at: Optional[datetime] = None,
                            ) -> Tuple[bool, str, str]:
-    """发布一条快手作品（支持自定义视频封面与存草稿），返回 ``(ok, result_url, error)``。"""
+    """发布一条快手作品（支持自定义视频封面与存草稿），返回 ``(ok, result_url, error)``。
+
+    ``platform_schedule_at`` 非空且非草稿时尝试驱动平台「定时发布」控件，
+    成功后回调 ``on_reserved``；控件缺失或失败则回退立即发布。
+    """
     files = [str(Path(path).resolve()) for path in media_paths
              if path and Path(path).exists()]
     if not files:
@@ -1063,7 +1127,7 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
     ok, result_url, error = False, "", ""
-    submitted = {"clicked": False}
+    submitted = {"clicked": False, "sched": False}
     publish_response = {"seen": False, "ok": False, "message": "", "url": ""}
 
     async def on_response(response):
@@ -1198,6 +1262,14 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
                 return False, "", cover_err
             await human_wait(page, 600)
 
+        # 平台侧定时发布:best-effort 驱动「定时发布」控件,失败回退立即发布
+        sched_requested = platform_schedule_at is not None and not save_as_draft
+        if sched_requested:
+            await _notify_stage(on_stage, "正在设置定时发布…")
+            if await _apply_schedule(page, platform_schedule_at):
+                submitted["sched"] = True
+            await human_wait(page, 800)
+
         await _dismiss_guides(page)
         action_label = "存草稿" if save_as_draft else "发布"
         await _notify_stage(on_stage, f"正在准备点击「{action_label}」…")
@@ -1222,8 +1294,19 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
         success_kw = _DRAFT_SUCCESS_KW if save_as_draft else _SUCCESS_KW
         while waited < deadline:
             url_lower = str(page.url or "").lower()
+            if sched_requested and submitted["sched"] and not submitted.get("confirmed"):
+                sched_text = await _visible_text(page, _SCHEDULE_SUCCESS_KW + _SCHEDULE_HINT_KW)
+                if sched_text:
+                    submitted["confirmed"] = True
+                    _log(f"命中定时发布提示「{sched_text}」，平台已预约本作品")
             if publish_response["seen"]:
                 if publish_response["ok"]:
+                    if (sched_requested and submitted["sched"]
+                            and not submitted.get("confirmed")
+                            and any(part in (publish_response["message"] or "")
+                                    for part in ("定时", "排队", "预约"))):
+                        submitted["confirmed"] = True
+                        _log("快手回包提示定时/排队，视为平台侧预约成功")
                     ok = True
                     break
                 error = (f"write_uncertain:快手返回{action_label}拒绝("
@@ -1249,6 +1332,12 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
             waited += await human_wait(page, 1000)
 
         if ok:
+            if sched_requested and submitted["sched"] and submitted.get("confirmed"):
+                try:
+                    await _notify_submit(on_reserved)
+                    _log("已回调引擎:平台侧预约成功")
+                except Exception:
+                    pass
             # 发布回包有 photoId 时直达作品；否则打开作品管理页。不能保存当前
             # /article/publish/video，否则“查看”只会重新回到上传页。
             current_url = str(page.url or "")

@@ -102,7 +102,15 @@ _DISMISS_GUIDE_SELECTORS = (
     "button:has-text('跳过')",
     ".guide-close",
 )
-_SUCCESS_KEYWORDS = ("稿件投递成功", "投稿成功", "已提交审核", "修改稿件")
+_SUCCESS_KEYWORDS = (
+    "稿件投递成功",
+    "投稿成功",
+    "已提交审核",
+    "修改稿件",
+    "定时发布成功",
+    "预约成功",
+    "已加入定时发布",
+)
 _DRAFT_SUCCESS_KEYWORDS = ("草稿保存成功", "已存入草稿箱", "已保存至草稿箱", "保存草稿成功", "保存成功")
 _VERIFY_KEYWORDS = ("安全验证", "请完成验证", "拖动滑块", "极验", "验证码", "身份验证")
 _UPLOAD_ERROR_KEYWORDS = ("上传失败", "转码失败", "文件损坏", "格式不支持", "超出大小限制")
@@ -1176,9 +1184,16 @@ async def publish_bilibili(
     upload_timeout_seconds: int = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     on_submit: Callable[[], object | Awaitable[object]] | None = None,
     on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+    on_reserved: Callable[[], object | Awaitable[object]] | None = None,
+    platform_schedule_at: Optional[datetime] = None,
     **_unused_kwargs: Any,
 ) -> Tuple[bool, str, str]:
-    """发布一条哔哩哔哩视频稿件（支持自定义封面与存草稿）或图文动态，返回 ``(ok, result_url, error)``。"""
+    """发布一条哔哩哔哩视频稿件（支持自定义封面、存草稿与平台侧定时预约），返回 ``(ok, result_url, error)``。
+
+    `platform_schedule_at` 落在平台窗口内时写入投稿表单 `dtime`（经 `_merge_add_v3_payload`
+    合并进 `/x/vu/web/add/v3` 请求体），平台到点自动发布；投稿成功且 dtime 生效时回调
+    `on_reserved()`，引擎据此把任务记为 `platform_reserved`。
+    """
     _ = storage_state_json, headed
     files = [str(Path(p).resolve()) for p in (media_paths or []) if p and Path(p).exists()]
     if not files:
@@ -1225,6 +1240,7 @@ async def publish_bilibili(
             desc=desc,
             tags=tag_list,
             bili_options=opts,
+            schedule_at=None if save_as_draft else platform_schedule_at,
         )
         built = format_bili_form(raw_form)
     except ValueError as exc:
@@ -1243,7 +1259,7 @@ async def publish_bilibili(
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
     ok, result_url, error = False, "", ""
-    submitted = {"clicked": False, "sent": False}
+    submitted = {"clicked": False, "sent": False, "sched": False}
     preupload_state: Dict[str, str] = {"error": ""}
     cover_state: Dict[str, str] = {"url": "", "custom": "", "custom_url": "", "api_fallback": "", "up_seq": "0"}
     publish_response: Dict[str, Any] = {"seen": False, "ok": False, "message": "", "url": ""}
@@ -1265,6 +1281,9 @@ async def publish_bilibili(
                 force_cover=force_cov,
             )
             if merged_body is not None:
+                # dtime 被合并进请求体（距现在 >2 小时）即视为平台侧定时预约生效
+                if '"dtime":' in merged_body:
+                    submitted["sched"] = True
                 await route.continue_(post_data=merged_body)
                 return
         await route.continue_()
@@ -1336,6 +1355,15 @@ async def publish_bilibili(
                 publish_response["url"] = (
                     f"https://www.bilibili.com/video/{bvid}" if bvid else VIDEO_MANAGE_URL
                 )
+
+    async def _mark_reserved() -> None:
+        """投稿成功且 dtime 真正进入请求体时回调引擎（失败不阻断发布结果）。"""
+        if not (submitted.get("sched") and on_reserved is not None):
+            return
+        try:
+            await _notify_submit(on_reserved)
+        except Exception:
+            pass
 
     await page.route("**/x/vu/web/add**", handle_add_v3)
     if save_as_draft:
@@ -1469,6 +1497,7 @@ async def publish_bilibili(
                 if publish_response["ok"]:
                     ok = True
                     result_url = publish_response["url"] or default_result_url
+                    await _mark_reserved()
                     break
                 error = (
                     f"write_uncertain:B 站返回{action_label}拒绝({publish_response['message']})，"
@@ -1480,6 +1509,7 @@ async def publish_bilibili(
             if succ_kw:
                 ok = True
                 result_url = publish_response["url"] or default_result_url
+                await _mark_reserved()
                 break
 
             if not submitted["sent"]:

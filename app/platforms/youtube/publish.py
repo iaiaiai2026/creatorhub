@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ...browser.human_interaction import DEFAULT_HUMAN_ENGINE, human_wait
 from ...browser.identity import Identity
 from ...browser.manager import BrowserManager
-from .._submit import notify_stage as _notify_stage
+from .._submit import notify_stage as _notify_stage, notify_submit as _notify_submit
 from .._upload_wait import (
     DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     UploadProgressTracker,
@@ -474,6 +475,58 @@ async def _read_studio_video_url(page) -> str:
     return ""
 
 
+async def _apply_schedule(page, schedule_at: datetime) -> bool:
+    """Best-effort 驱动 Studio「定时发布 / Schedule」控件；失败返回 False 回退立即发布。"""
+    date_text = schedule_at.strftime("%m/%d/%Y")
+    time_text = schedule_at.strftime("%I:%M %p")
+    try:
+        clicked = False
+        candidates = page.locator(
+            'label, [role="radio"], ytcp-form-property, [class*="schedule"], span'
+        )
+        count = await candidates.count()
+        for index in range(min(count, 80)):
+            candidate = candidates.nth(index)
+            try:
+                if not await candidate.is_visible():
+                    continue
+                text = ((await candidate.inner_text()) or "").strip()
+            except Exception:
+                continue
+            if text.lower() in {"schedule", "scheduled"} or ("定时" in text and len(text) <= 16):
+                try:
+                    await candidate.scroll_into_view_if_needed(timeout=2000)
+                    await candidate.click(timeout=3000)
+                    clicked = True
+                    break
+                except Exception:
+                    continue
+        if not clicked:
+            return False
+        await human_wait(page, 700)
+        filled = False
+        for selector in (
+            'ytcp-text-date-time-picker input',
+            'input[name*="schedule" i]',
+            'input[placeholder*="日期"]',
+            'input[placeholder*="date" i]',
+        ):
+            try:
+                loc = page.locator(selector)
+                if await loc.count() == 0:
+                    continue
+                await loc.first.click(timeout=3000)
+                await loc.first.fill(f"{date_text} {time_text}", timeout=3000)
+                await loc.first.press("Enter", timeout=2000)
+                filled = True
+                break
+            except Exception:
+                continue
+        return filled
+    except Exception:
+        return False
+
+
 async def publish_youtube(
     mgr: BrowserManager,
     identity: Identity,
@@ -490,9 +543,14 @@ async def publish_youtube(
     headed: bool = True,
     on_submit: Optional[Callable[[], Any]] = None,
     on_stage: Optional[Callable[[str], Any]] = None,
+    on_reserved: Optional[Callable[[], Any]] = None,
+    platform_schedule_at: Optional[datetime] = None,
     upload_timeout_seconds: int = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
 ) -> Tuple[bool, str, str]:
     """在账号隔离浏览器中通过 YouTube Studio 上传并发布视频 / Shorts（支持自定义缩略图与自动存 Studio 草稿）。
+
+    ``platform_schedule_at`` 非空时在可见性步骤旁尝试驱动「定时发布 / Schedule」
+    控件并填写日期时间；成功后回调 ``on_reserved``，失败回退立即发布。
 
     返回 `(ok, published_url, error)`。
     """
@@ -800,6 +858,14 @@ async def publish_youtube(
         if opts["premiere"] and effective_vis == "public":
             await _set_checkbox_state(page, STUDIO_PREMIERE_CHECKBOX, True)
 
+        # 平台侧定时发布:best-effort 驱动「Schedule / 定时发布」控件,失败回退立即发布
+        sched_applied = False
+        if platform_schedule_at is not None:
+            await _notify_stage(on_stage, "正在设置定时发布…")
+            sched_applied = await _apply_schedule(page, platform_schedule_at)
+            if sched_applied:
+                await human_wait(page, 800)
+
         if not video_link:
             video_link = await _read_studio_video_url(page)
 
@@ -843,6 +909,12 @@ async def publish_youtube(
                 from ...browser.youtube_actions import post_youtube_comment_on_page
 
                 await post_youtube_comment_on_page(page, video_link, opts["first_comment"])
+            except Exception:
+                pass
+
+        if sched_applied:
+            try:
+                await _notify_submit(on_reserved)
             except Exception:
                 pass
 

@@ -22,7 +22,7 @@ from ...browser.human_interaction import (
 from ...browser.identity import Identity
 from ...browser.manager import BrowserManager
 from ...media_tools import prepared_cover_file
-from .._submit import notify_stage as _notify_stage
+from .._submit import notify_stage as _notify_stage, notify_submit as _notify_submit
 from .._upload_wait import (
     DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     UploadProgressTracker,
@@ -384,6 +384,79 @@ async def _set_publish_visibility(page: Any, interaction: Any,
         except Exception:
             continue
     raise RuntimeError(f"未找到可见范围选项：{desired}")
+
+
+_XHS_SCHEDULE_TEXTS = ("定时发布", "定时发表", "预约发布")
+_XHS_SCHEDULE_CONFIRM_TEXTS = ("确定", "确认", "保存")
+
+
+async def _apply_xhs_schedule(page: Any, interaction: Any, when: Any) -> bool:
+    """尽力驱动发布页「定时发布」控件;失败返回 False,由调用方回退立即发布。
+
+    xhs 发布页 DOM 有改版风险,采用多层兜底:文本标签点开定时控件 →
+    找可见日期/时间输入框填入 → 回读校验;全程 best-effort,不误判成功。
+    """
+    try:
+        date_text = when.strftime("%Y-%m-%d")
+        time_text = when.strftime("%H:%M")
+    except Exception:
+        return False
+    # 1) 点开定时控件
+    opened = False
+    for text in _XHS_SCHEDULE_TEXTS:
+        try:
+            loc = page.get_by_text(text, exact=False).first
+            if await loc.count() and await loc.is_visible():
+                await interaction.click_visible(loc)
+                opened = True
+                await interaction.pause(0.4, 0.8)
+                break
+        except Exception:
+            continue
+    if not opened:
+        return False
+    # 2) 填写日期时间输入框
+    filled = False
+    for sel in ('input[placeholder*="日期"]', 'input[placeholder*="时间"]',
+                '[class*="picker"] input', 'input[type="text"]'):
+        try:
+            inputs = page.locator(sel)
+            count = min(int(await inputs.count()), 6)
+        except Exception:
+            continue
+        for idx in range(count):
+            inp = inputs.nth(idx)
+            try:
+                if not await inp.is_visible():
+                    continue
+                existing = str(await inp.input_value() or "").strip()
+                if existing:
+                    continue
+                await interaction.type_short(
+                    inp, f"{date_text} {time_text}",
+                    page=page, field_name="定时发布时间")
+                await interaction.pause(0.3, 0.6)
+                readback = str(await inp.input_value() or "").strip()
+                if date_text in readback:
+                    filled = True
+                    break
+            except Exception:
+                continue
+        if filled:
+            break
+    if not filled:
+        return False
+    # 3) 弹出层可能需要确认按钮
+    for text in _XHS_SCHEDULE_CONFIRM_TEXTS:
+        try:
+            btn = page.get_by_text(text, exact=True).first
+            if await btn.count() and await btn.is_visible():
+                await interaction.click_visible(btn)
+                await interaction.pause(0.2, 0.45)
+                break
+        except Exception:
+            continue
+    return True
 
 
 _XHS_OPERATOR_SEL = (
@@ -1352,7 +1425,9 @@ async def publish_xhs_browser(
         cover_path: str = "",
         save_as_draft: bool = False,
         on_submit: Any = None,
-        on_stage: Any = None) -> XhsWriteOutcome:
+        on_stage: Any = None,
+        on_reserved: Any = None,
+        platform_schedule_at: Any = None) -> XhsWriteOutcome:
     """Submit one note (or save to creator draft box) once; never retry after submission."""
     try:
         paths = validate_publish_files(media_type, files)
@@ -1363,7 +1438,17 @@ async def publish_xhs_browser(
     interaction = mgr.xhs_interaction
     eff_upload_timeout = max(60, int(upload_timeout_seconds or DEFAULT_UPLOAD_TIMEOUT_SECONDS))
     size_label = format_media_size(paths)
-    submitted = {"clicked": False}
+    submitted = {"clicked": False, "sched": False}
+
+    async def _mark_reserved() -> None:
+        """发布成功且定时发布真正设置成功时回调引擎(失败不阻断发布结果)。"""
+        if not (submitted.get("sched") and on_reserved is not None):
+            return
+        try:
+            await _notify_submit(on_reserved)
+        except Exception:
+            pass
+
     evidence = {
         "accepted": False,
         "url": "",
@@ -1469,6 +1554,22 @@ async def publish_xhs_browser(
                 return XhsWriteOutcome(
                     "failed", error=f"设置可见范围失败: {exc}")
 
+            if platform_schedule_at is not None and not save_as_draft:
+                await _notify_stage(on_stage, "正在设置定时发布…")
+                try:
+                    submitted["sched"] = await _apply_xhs_schedule(
+                        page, interaction, platform_schedule_at)
+                except Exception as exc:
+                    submitted["sched"] = False
+                    _log.warning("小红书定时发布控件驱动异常: %r", exc)
+                if submitted["sched"]:
+                    await _notify_stage(
+                        on_stage,
+                        f"定时发布已设置：{platform_schedule_at:%Y-%m-%d %H:%M}")
+                else:
+                    _log.warning(
+                        "小红书定时发布控件驱动失败，回退立即发布")
+
             action_label = "暂存离开" if save_as_draft else "发布"
             submit_group = "publish.draft" if save_as_draft else "publish.submit"
             await _notify_stage(on_stage, f"正在准备点击「{action_label}」…")
@@ -1516,6 +1617,7 @@ async def publish_xhs_browser(
                 if (evidence["accepted"] and accepted_note_id
                         and not evidence["business_rejected"]):
                     await interaction.pause(1.8, 3.2)
+                    await _mark_reserved()
                     return XhsWriteOutcome(
                         "success",
                         result=f"https://www.xiaohongshu.com/explore/{accepted_note_id}",
@@ -1545,9 +1647,11 @@ async def publish_xhs_browser(
                         str(getattr(page, "url", "") or evidence["url"])
                     )
                     if evidence["accepted"] and note_id and not evidence["business_rejected"]:
+                        await _mark_reserved()
                         return XhsWriteOutcome("success", result=result)
                     if not title:
                         if evidence["accepted"] and not evidence["business_rejected"]:
+                            await _mark_reserved()
                             return XhsWriteOutcome("success", result=result)
                         return XhsWriteOutcome(
                             "uncertain",
@@ -1568,8 +1672,10 @@ async def publish_xhs_browser(
                         ),
                     )
                     if confirmed:
+                        await _mark_reserved()
                         return XhsWriteOutcome("success", result=result)
                     if evidence["accepted"] and note_id and not evidence["business_rejected"]:
+                        await _mark_reserved()
                         return XhsWriteOutcome("success", result=result)
                     return XhsWriteOutcome(
                         "uncertain",

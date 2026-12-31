@@ -465,7 +465,8 @@ class PublishTask(SQLModel, table=True):
     channels_options_json: str = "{}"                  # 视频号发布扩展参数(collection_name/link_type/link_target/link_miniapp_name/mount_strict/fallback_draft_on_mount_fail/activity_name/declare_original/mark_tag)
     scheduled_at: Optional[datetime] = None            # UTC；空=尽快发
     scheduled_at_is_utc: bool = True  # 存量无时区预约需要人工确认，不自动猜时区
-    status: str = "pending"        # draft | pending | publishing | uncertain | done | failed | canceled
+    platform_scheduled_at: Optional[datetime] = None   # 平台侧预约成功时记录的预约时间(UTC)；done_at 保持 None 直到平台到点真发
+    status: str = "pending"        # draft | pending | publishing | platform_reserved | uncertain | done | failed | canceled
     result_url: str = ""           # 发布成功后的笔记链接(能取到则填)
     error: str = ""
     blocked_reason: str = ""

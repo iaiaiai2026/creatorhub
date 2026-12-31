@@ -15,6 +15,7 @@ const PUB_STATUS_LABELS = {
   pending: { text: "排队待发", cls: "info" },
   publishing: { text: "正在发布", cls: "info" },
   uncertain: { text: "待人工核对", cls: "warn" },
+  platform_reserved: { text: "平台已预约", cls: "ok" },
   done: { text: "已发布", cls: "ok" },
   failed: { text: "发布失败", cls: "danger" },
   canceled: { text: "已取消", cls: "muted" },

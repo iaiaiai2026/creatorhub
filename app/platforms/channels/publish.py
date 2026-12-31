@@ -171,6 +171,24 @@ _QR_GUIDE_SEL = ['.post-view .mobile-guide-qr-code .weui-desktop-dialog__title',
 # 发布成功判据(页面跳转/出现提示)
 _OK_TEXTS = ["发表成功", "发布成功", "提交成功"]
 _DRAFT_OK_TEXTS = ["保存成功", "草稿保存成功", "已保存到草稿箱", "保存草稿成功", "已存入草稿箱"]
+# 平台侧定时发表成功判据与控件选择器(best-effort,失败回退立即发表)
+_SCHEDULE_OK_KW = ["定时发表成功", "预约成功", "已加入定时发表", "定时发布成功", "定时发表已生效"]
+_SCHEDULE_TOGGLE_SEL = [
+    'label:has-text("定时发表")',
+    'label:has-text("定时发布")',
+    '[role="radio"]:has-text("定时发表")',
+    '[role="radio"]:has-text("定时")',
+    '[class*="radio"]:has-text("定时")',
+    '[class*="checkbox"]:has-text("定时")',
+]
+_SCHEDULE_TIME_SEL = [
+    'input[placeholder*="时间"]',
+    'input[placeholder*="日期"]',
+    'input[placeholder*="选择"]',
+    'input[class*="date"]',
+    'input[class*="time"]',
+    '.weui-desktop-form [class*="picker"] input',
+]
 _UPLOAD_BUSY_KW = ("正在上传", "上传中", "转码中", "处理中")
 _UPLOAD_ERR_KW = ("上传失败", "转码失败", "格式不支持", "超出时长", "超过大小")
 _VERIFY_KW = ("扫码验证", "人脸验证", "安全验证", "滑块验证", "身份验证", "请用官方发布页面完成验证")
@@ -1498,6 +1516,68 @@ async def _click_in_frames(page, selectors, timeout=4000) -> bool:
     return False
 
 
+async def _apply_schedule(page, schedule_at: datetime) -> bool:
+    """Best-effort 驱动「定时发表」控件:先切到定时模式,再填日期时间。
+    返回 False 表示未找到控件或没填上(调用方回退立即发表,不阻塞发布)。"""
+    when = schedule_at.strftime("%Y-%m-%d %H:%M")
+    toggled = False
+    try:
+        for frame in page.frames:
+            for sel in _SCHEDULE_TOGGLE_SEL:
+                try:
+                    loc = frame.locator(sel)
+                    for idx in range(min(await loc.count(), 8)):
+                        cand = loc.nth(idx)
+                        try:
+                            if not await cand.is_visible():
+                                continue
+                            txt = _norm_label(await cand.inner_text())
+                            if "定时" not in txt or len(txt) > 20:
+                                continue
+                            await cand.scroll_into_view_if_needed()
+                            await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=3000)
+                            toggled = True
+                            break
+                        except Exception:
+                            continue
+                except Exception:
+                    continue
+                if toggled:
+                    break
+            if toggled:
+                break
+        if not toggled:
+            log.warning("[channels_publish] 未找到「定时发表」控件,回退立即发表")
+            return False
+        await human_wait(page, 800)
+        filled = False
+        for frame in page.frames:
+            for sel in _SCHEDULE_TIME_SEL:
+                try:
+                    loc = frame.locator(sel)
+                    if not await loc.count():
+                        continue
+                    cand = loc.first
+                    if not await cand.is_visible():
+                        continue
+                    await cand.scroll_into_view_if_needed()
+                    await cand.click(timeout=3000)
+                    await DEFAULT_HUMAN_ENGINE.type_text(cand, when, page=page, clear=True, timeout=3000)
+                    await cand.press("Enter")
+                    filled = True
+                    break
+                except Exception:
+                    continue
+            if filled:
+                break
+        if not filled:
+            log.warning("[channels_publish] 「定时发表」日期时间未填上,回退立即发表")
+        return filled
+    except Exception as exc:
+        log.warning("[channels_publish] 定时发表控件驱动异常(回退立即发表): %r", exc)
+        return False
+
+
 async def _set_location(page, location: str):
     """设置视频号位置 POI(可选,best-effort)。任何一步失败都只记日志、跳过,不影响发布。
     流程:点开位置控件 -> 输入搜索 -> 点第一个结果。选择器需真号校准(见 _POI_*)。"""
@@ -2246,11 +2326,15 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
                            channels_options: Optional[dict[str, Any]] = None,
                            on_submit: Callable[[], object | Awaitable[object]] | None = None,
                            on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+                           on_reserved: Callable[[], object | Awaitable[object]] | None = None,
+                           platform_schedule_at: Optional[datetime] = None,
                            ) -> Tuple[bool, str, str]:
     """发布一条视频号作品（支持自定义视频封面、合集/剧集/小程序/公众号链接挂载、活动/原创/标注与保存草稿）。
     返回 (ok, result_url, error)。
     location:可选,视频号位置 POI(best-effort,设不上不影响发布)。
     channels_options:可选,视频号扩展挂载配置(默认严格模式 mount_strict=True,挂载失败阻止裸发)。
+    platform_schedule_at:平台侧预约发布时间(best-effort 驱动「定时发表」控件);
+      控件驱动成功且平台受理作品时回调 on_reserved,引擎据此记 platform_reserved;失败回退立即发表。
     storage_state_json 仅校验用,实际登录态在该账号持久 profile 里。"""
     files = [str(Path(p)) for p in media_paths if p and Path(p).exists()]
     if not files:
@@ -2268,7 +2352,7 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
     ok, result_url, error = False, "", ""
-    submitted = {"clicked": False}
+    submitted = {"clicked": False, "sched": False, "confirmed": False}
     submit_mode = {"save_as_draft": bool(save_as_draft)}
     draft_fallback_note = ""
     channels_state = {
@@ -2467,6 +2551,14 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
         await _dismiss_channels_guides(page)
         await human_wait(page, 800)
 
+        # 平台侧定时发表:best-effort 驱动「定时发表」控件,失败回退立即发表
+        sched_requested = platform_schedule_at is not None and not submit_mode["save_as_draft"]
+        if sched_requested:
+            await _notify_stage(on_stage, "正在设置定时发表…")
+            if await _apply_schedule(page, platform_schedule_at):
+                submitted["sched"] = True
+            await human_wait(page, 800)
+
         eff_draft = submit_mode["save_as_draft"]
         action_label = "保存草稿" if eff_draft else "发表"
         await _notify_stage(on_stage, f"正在准备点击「{action_label}」…")
@@ -2510,10 +2602,18 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
         # 等成功:监听接口回执、跳到管理/草稿页或出现 toast；同时识别扫码/过脸/滑块验证
         poll_deadline = asyncio.get_running_loop().time() + max(1, int(timeout_seconds))
         verify_notified = False
-        ok_texts = _DRAFT_OK_TEXTS if eff_draft else _OK_TEXTS
+        ok_texts = (_DRAFT_OK_TEXTS if eff_draft else _OK_TEXTS) + (
+            _SCHEDULE_OK_KW if (sched_requested and submitted["sched"]) else []
+        )
         while asyncio.get_running_loop().time() < poll_deadline:
             # 点发表后原创拦截窗可能才弹出：循环内持续收窗，否则它盖住底栏导致无回执
             await _dismiss_original_intercept(page)
+            if (sched_requested and submitted["sched"]
+                    and not submitted["confirmed"]):
+                sched_text = await _any_text_in_frames(page, _SCHEDULE_OK_KW)
+                if sched_text:
+                    submitted["confirmed"] = True
+                    log.info("[channels_publish] 命中定时发表提示「%s」，平台已预约本作品", sched_text)
             if channels_state["accepted"]:
                 ok = True
                 break
@@ -2553,6 +2653,13 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
             await human_wait(page, 2000)
 
         if ok:
+            if (sched_requested and submitted["sched"] and not eff_draft
+                    and (submitted["confirmed"] or channels_state["accepted"])):
+                try:
+                    await _notify_submit(on_reserved)
+                    log.info("[channels_publish] 已回调引擎:平台侧预约成功")
+                except Exception:
+                    pass
             current = str(page.url or "")
             if eff_draft:
                 result_url = current if "/post/draft" in current.lower() else DRAFT_URL

@@ -1780,6 +1780,9 @@ class HealthProbeMixin:
                 break
 
     # ── 本账号作品健康监控与每日数据快照 ──
+    # 单账号作品健康抓取上限:浏览器/gate 无超时挂起时,防一条账号停摆整条串行引擎循环
+    _WORK_HEALTH_ACCOUNT_TIMEOUT = 300.0
+
     async def _check_work_health(self):
         """定期同步本账号作品,检测「持续0播 / 违规下架」并推送;顺带写每日数据快照。"""
         import random
@@ -1813,11 +1816,12 @@ class HealthProbeMixin:
                 continue
             log.info("作品健康:开始账号 %s (%s)", aid, platform)
             tk_author_stats: dict = {}
-            try:
+
+            async def _fetch():
                 async with self._operation_guard(aid, OperationKind.READ_HEAVY, skip_busy=True):
                     if not self.risk.preflight(
                             aid, OperationKind.READ_HEAVY).allowed:
-                        continue
+                        return [], ""
                     if platform == "douyin" and self.cfg.engine.douyin_read_mode in {"api", "hybrid"}:
                         with get_session() as s:
                             acc_row = s.get(DouyinAccount, aid)
@@ -1882,8 +1886,18 @@ class HealthProbeMixin:
                         self.risk.record_failure(aid, OperationKind.READ_HEAVY, err)
                     else:
                         self.risk.record_success(aid, OperationKind.READ_HEAVY)
+                    return items, err
+
+            try:
+                items, err = await asyncio.wait_for(
+                    _fetch(), timeout=self._WORK_HEALTH_ACCOUNT_TIMEOUT)
             except _AccountCheckBusy:
                 log.info("作品健康:账号 %s (%s) 忙,跳过", aid, platform)
+                continue
+            except asyncio.TimeoutError:
+                self.risk.record_failure(aid, OperationKind.READ_HEAVY, "作品健康抓取超时")
+                log.warning("作品健康:账号 %s (%s) 超过 %ss 未完成,跳过该账号(防串行循环停摆)",
+                            aid, platform, int(self._WORK_HEALTH_ACCOUNT_TIMEOUT))
                 continue
             except Exception as e:
                 self.risk.record_failure(aid, OperationKind.READ_HEAVY, e)

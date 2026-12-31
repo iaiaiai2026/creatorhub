@@ -9,8 +9,9 @@ import logging
 import threading
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import ExitStack
+from datetime import datetime
 from functools import partial
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from ...browser.identity import Identity
 from ...browser.manager import BrowserManager
@@ -158,7 +159,9 @@ async def publish_xhs(mgr: BrowserManager, identity: Identity, storage_state_jso
                       save_as_draft: bool = False,
                       user_agent: str = "",
                       on_submit=None, preserve_error: bool = False,
-                      on_stage=None
+                      on_stage=None,
+                      on_reserved: Any = None,
+                      platform_schedule_at: Optional[datetime] = None
                       ) -> Tuple[bool, str, str | XhsApiError]:
     """发布一条小红书笔记（支持自定义视频封面与暂存平台草稿箱）。返回 (ok, result_url, error)。
     页面模式使用账号持久 Profile；API 仅为显式兼容模式。"""
@@ -186,7 +189,8 @@ async def publish_xhs(mgr: BrowserManager, identity: Identity, storage_state_jso
             upload_timeout_seconds=upload_timeout_seconds,
             visibility=visibility,
             cover_path=cover_path, save_as_draft=save_as_draft,
-            on_submit=on_submit, on_stage=on_stage)
+            on_submit=on_submit, on_stage=on_stage,
+            on_reserved=on_reserved, platform_schedule_at=platform_schedule_at)
         return outcome.legacy()
 
     await _notify_stage(on_stage, "正在通过小红书创作者 API 上传与发布…")

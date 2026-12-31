@@ -19,7 +19,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable, List, Tuple
+from typing import Awaitable, Callable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from ...browser.human_interaction import (
@@ -961,6 +961,71 @@ async def _apply_publish_settings(page, visibility: str, allow_save: bool) -> st
     return ""
 
 
+async def _apply_schedule(page, schedule_at: datetime) -> bool:
+    """Best-effort 驱动发表页「定时发布」控件:点定时单选后填日期时间。
+
+    控件与时间都设置成功才返回 True;失败返回 False 由主流程回退立即发布。
+    抖音发表页定时控件为 semi-radio + 日期时间选择器,改版后选择器漂移时自然回退
+    (等待循环里「距离定时发布时间」倒计时提示是平台已收预约的最终信号)。
+    """
+    when = schedule_at.strftime("%Y-%m-%d %H:%M")
+    try:
+        radios = page.locator('label.semi-radio, .semi-radio, label[class*="radio"], [class*="radio"]')
+        n = await radios.count()
+        clicked = False
+        for i in range(min(n, 40)):
+            r = radios.nth(i)
+            try:
+                txt = ((await r.inner_text()) or "").strip()
+            except Exception:
+                continue
+            if "定时发布" in txt:
+                await r.scroll_into_view_if_needed(timeout=2000)
+                await DEFAULT_HUMAN_ENGINE.click_locator(r, page=page, timeout=2000)
+                clicked = True
+                _log(f"已点「定时发布」控件: {txt!r}")
+                break
+        if not clicked:
+            _log("⚠️ 未找到「定时发布」单选(选择器可能改版),回退立即发布")
+            return False
+        await human_wait(page, 600)
+        filled = False
+        for sel in ('input[placeholder*="时间"]', 'input[placeholder*="日期"]',
+                    'input[class*="date"]', 'input[class*="time"]',
+                    '.semi-date-picker input', '.semi-input[placeholder*="选择"]'):
+            try:
+                loc = page.locator(sel).first
+                if await loc.count():
+                    await loc.click(timeout=2000)
+                    await loc.fill(when, timeout=2000)
+                    filled = True
+                    _log(f"已填定时发布时间 {when} ({sel})")
+                    break
+            except Exception:
+                continue
+        if not filled:
+            # 定时单选已点但时间没填上:点回「立即发布」避免按平台默认时间误约
+            _log("⚠️ 未填到定时发布时间输入框,点回「立即发布」")
+            try:
+                radios2 = page.locator('label.semi-radio, .semi-radio, label[class*="radio"], [class*="radio"]')
+                n2 = await radios2.count()
+                for i in range(min(n2, 40)):
+                    r = radios2.nth(i)
+                    try:
+                        txt = ((await r.inner_text()) or "").strip()
+                    except Exception:
+                        continue
+                    if "立即发布" in txt:
+                        await DEFAULT_HUMAN_ENGINE.click_locator(r, page=page, timeout=2000)
+                        break
+            except Exception:
+                pass
+        return filled
+    except Exception as e:
+        _log(f"⚠️ 定时发布控件驱动异常: {e!r},回退立即发布")
+        return False
+
+
 def _is_submit_api_path(path: str, *, save_as_draft: bool) -> bool:
     if save_as_draft:
         return any(seg in path for seg in (
@@ -994,10 +1059,14 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
                          upload_timeout_seconds: int = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
                          on_submit: Callable[[], object | Awaitable[object]] | None = None,
                          on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+                         on_reserved: Callable[[], object | Awaitable[object]] | None = None,
+                         platform_schedule_at: Optional[datetime] = None,
                          ) -> Tuple[bool, str, str]:
     """发布一条抖音作品（支持自定义视频封面与暂存草稿箱）。返回 (ok, result_url, error)。
     storage_state_json 仅用于校验(实际登录态在该账号持久 profile 里)。
-    visibility: public 公开 | friends 好友可见 | private 仅自己可见;allow_save: 是否允许他人保存。"""
+    visibility: public 公开 | friends 好友可见 | private 仅自己可见;allow_save: 是否允许他人保存。
+    platform_schedule_at: 平台侧定时发布时间(引擎滚动预约);控件驱动成功且平台确认后回调 on_reserved,
+    失败回退立即发布。"""
     files = [str(Path(p)) for p in media_paths if p and Path(p).exists()]
     if not files:
         return False, "", "没有可用的本地媒体文件(路径不存在)"
@@ -1038,6 +1107,7 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
         "post_id": "",
         "rejected": "",
         "verify_hint": "",
+        "sched": False,
     }
 
     def on_request(request):
@@ -1186,6 +1256,13 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
                 return False, "", cover_err
             await human_wait(page, 600)
 
+        # 平台侧定时发布:best-effort 驱动「定时发布」控件,失败回退立即发布
+        sched_requested = platform_schedule_at is not None and not save_as_draft
+        if sched_requested:
+            await _notify_stage(on_stage, "正在设置定时发布…")
+            await _apply_schedule(page, platform_schedule_at)
+            await human_wait(page, 800)
+
         await _dismiss_guides(page)
         await _dismiss_mention_suggest(page)
         action_label = "暂存离开" if save_as_draft else "发布"
@@ -1255,6 +1332,11 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
         retry_after = float(DEFAULT_HUMAN_ENGINE.rng.uniform(8.5, 12.5))
         success_kw = _DRAFT_SUCCESS_KW if save_as_draft else _SUCCESS_KW
         while waited < deadline:
+            # 「距离定时发布时间」倒计时提示 = 平台已收预约,先于 blocked 分支标记
+            if sched_requested and not create_state["sched"]:
+                if await _visible_any(page, ("距离定时发布时间",)):
+                    create_state["sched"] = True
+                    _log("命中定时发布倒计时提示,平台已预约本作品")
             if create_state["accepted"] and (save_as_draft or create_state["post_id"]):
                 ok = True
                 _log(f"命中抖音{action_label}响应 postId={create_state['post_id']}")
@@ -1292,6 +1374,10 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
                 break
             blocked = await _visible_any(page, _BLOCKED_KW)
             if blocked and not verify_notified and not create_state["verify_hint"] and not create_state["accepted"]:
+                if blocked == "距离定时发布时间" and create_state["sched"]:
+                    ok = True
+                    _log(f"命中倒计时提示「{blocked}」,视为定时发布成功")
+                    break
                 png = await _dump(page, "blocked")
                 error = (f"write_uncertain:抖音{action_label}受阻（页面提示：{blocked}），"
                          f"请到抖音创作中心确认（系统不会自动重发）。"
@@ -1354,6 +1440,12 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
             else:
                 result_url = MANAGE_URL
             _log(f"{action_label}成功 url={result_url}")
+            if create_state["sched"]:
+                try:
+                    await _notify_submit(on_reserved)
+                    _log("已回调引擎:平台侧预约成功")
+                except Exception:
+                    pass
         elif not error and (verify_notified or create_state["verify_hint"]):
             hint = create_state["verify_hint"] or "短信验证码/扫码"
             error = (f"write_uncertain:发布被抖音风控拦下,需人工验证({hint}),"
