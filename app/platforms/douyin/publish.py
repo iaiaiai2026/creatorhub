@@ -1260,7 +1260,14 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
         sched_requested = platform_schedule_at is not None and not save_as_draft
         if sched_requested:
             await _notify_stage(on_stage, "正在设置定时发布…")
-            await _apply_schedule(page, platform_schedule_at)
+            if not await _apply_schedule(page, platform_schedule_at):
+                # 定时控件失败不再直接点发布(#78 提前一天的根因):
+                # 退回本地预约队列,保留 scheduled_at 等重试。
+                await _dump(page, "sched-failed")
+                return False, "", (
+                    "sched_fallback:平台定时发布设置失败,"
+                    "退回本地预约队列等待重试(未点击发布)"
+                )
             await human_wait(page, 800)
 
         await _dismiss_guides(page)

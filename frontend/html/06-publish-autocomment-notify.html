@@ -411,6 +411,7 @@
           <option value="failed">失败</option>
           <option value="canceled">已取消</option>
           <option value="uncertain">结果待确认</option>
+          <option value="rolling">待滚动登记</option>
         </select>
         <span class="filter-count" id="pub-task-count" role="status" aria-live="polite"></span>
         <button type="button" class="ghost sm wb-toolbar-clear" id="pub-clear-btn" aria-label="一键清理发布记录" onclick="openPubClearModal()"><svg><use href="#i-trash"/></svg>一键清理</button>
@@ -720,7 +721,10 @@
       <div class="stack">
         <div class="ac-policy-strip" id="da-engine-strip" data-state="ok">
           <div class="ac-policy-copy">
-            <b>全局自动补弹幕配置(只读)</b>
+            <label class="switch-row" for="da-auto-enabled">
+              <input type="checkbox" id="da-auto-enabled" checked onchange="daToggleAutoEnabled(this)">
+              <b>每日自动补弹幕</b>
+            </label>
             <p id="da-engine-desc">引擎每日检查当日新作品并自动补发弹幕;读取设置中…</p>
           </div>
           <div class="ac-policy-actions">

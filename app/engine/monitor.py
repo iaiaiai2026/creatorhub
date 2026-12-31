@@ -19,10 +19,34 @@ from app.db import get_session
 from app.engine.collection import KeywordCollector
 from app.engine.dm_automation import XhsDmAutomation
 from app.engine.downloader import Downloader
-from app.engine.monitor_helpers import _AccountCheckBusy, _WRITE_SUBMIT_PREFIX, log
+from app.engine.monitor_helpers import (  # noqa: F401 - helper re-export for snapshot tests
+    _AccountCheckBusy,
+    _WRITE_SUBMIT_PREFIX,
+    _danmaku_matches,
+    _douyin_scan_since,
+    _monitor_content_matches,
+    _monitor_strategy,
+    _round_robin_by_account,
+    _select_douyin_awemes,
+    log,
+)
 from app.models import AccountActionTask, CommentTask, CommentWatch, ContentRecord, DanmakuWatch, DouyinAccount, FeedWork, KeywordCollectionContent, KeywordCollectionJob, MonitorTarget, PublishTask
 from app.operations import record_account_operation
 from app.platforms.xhs import XhsApiError
+# 快照测试兼容层：mixin 拆分后，测试仍 patch monitor 模块上的这些名字
+# （monkeypatch.setattr(monitor, "DouyinClient", ...) 等）；mixin 内解析的
+# 模块全局是各自模块，因此这里同时 re-export 到 monitor 命名空间供测试定位。
+from app.browser import (  # noqa: F401
+    fetch_self_profile,
+    fetch_videos,
+    fetch_xhs_note_detail,
+    fetch_xhs_self_profile,
+)
+from app.browser.tiktok_fetcher import fetch_tiktok_self_profile  # noqa: F401
+from app.platforms.douyin import DouyinClient  # noqa: F401
+from app.platforms.xhs import XhsApiClient  # noqa: F401
+from app.platforms.xhs import creator_check  # noqa: F401
+
 from app.profiles import account_requires_dedicated_proxy, pick_ephemeral_proxy, resolve_pool_proxy_row
 from app.progress_hub import progress_hub
 from app.services.task_liveness import is_task_live
@@ -1561,3 +1585,36 @@ class MonitorEngine(
                 duration_ms=duration_ms)
         except Exception:
             log.exception("record collection operation failed for job %s", job.id)
+
+
+# 快照测试兼容：测试 patch monitor.publish_douyin / monitor.send_dm 等，
+# 这些名字定义在各 mixin 模块（publish_jobs / action_jobs /
+# comment_task_runner）的 __dict__ 里。给 monitor 模块接别名，使
+# patch monitor.X 同步改写 mixin 模块的全局绑定。
+import sys as _sys
+from app.engine._alias import make_alias_module as _make_alias
+import app.engine.publish_jobs as _publish_jobs_ns
+import app.engine.action_jobs as _action_jobs_ns
+import app.engine.comment_task_runner as _comment_runner_ns
+
+_make_alias(_sys.modules[__name__], {
+    # publish_jobs
+    "publish_douyin": _publish_jobs_ns,
+    "publish_xhs": _publish_jobs_ns,
+    "publish_bilibili": _publish_jobs_ns,
+    "publish_channels": _publish_jobs_ns,
+    "publish_facebook": _publish_jobs_ns,
+    "publish_youtube": _publish_jobs_ns,
+    "publish_instagram": _publish_jobs_ns,
+    "publish_kuaishou": _publish_jobs_ns,
+    "publish_rednote": _publish_jobs_ns,
+    "publish_tiktok": _publish_jobs_ns,
+    "publish_twitter": _publish_jobs_ns,
+    # action_jobs
+    "send_dm": _action_jobs_ns,
+    "send_dm_api": _action_jobs_ns,
+    "do_follow": _action_jobs_ns,
+    # comment_task_runner
+    "post_comment_browser": _comment_runner_ns,
+    "comment_xhs_browser": _comment_runner_ns,
+})

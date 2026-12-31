@@ -622,8 +622,15 @@ async function addPublish(opts = {}) {
   }); } finally { PUB_SUBMITTING = false; }
   refreshPublish();
 }
-const PUB_ST = { draft: "本地草稿", pending: "排队中", publishing: "发布中", uncertain: "结果待确认", platform_reserved: "平台已预约", done: "已发布", failed: "失败", canceled: "已取消" };
-const PUB_PILL = { draft: "draft", pending: "pending", publishing: "downloading", uncertain: "downloading", platform_reserved: "pending", done: "done", failed: "failed", canceled: "invalid" };
+const PUB_ST = { draft: "本地草稿", pending: "排队中", publishing: "发布中", uncertain: "结果待确认", platform_reserved: "平台已预约", pending_rolling: "待滚动登记", rolling: "待滚动登记", done: "已发布", failed: "失败", canceled: "已取消" };
+const PUB_PILL = { draft: "draft", pending: "pending", publishing: "downloading", uncertain: "downloading", platform_reserved: "pending", pending_rolling: "pending", rolling: "pending", done: "done", failed: "failed", canceled: "invalid" };
+// 滚动登记(t1 引擎):预约时间落在平台定时窗口外的任务登记入库,窗口滚动进来后再提交平台预约。
+// 状态名以引擎实现为准(pending_rolling / rolling 两个约定名都兼容),另认 rolling_in_at 字段标记。
+function pubIsRolling(t) {
+  if (!t) return false;
+  if (t.status === "pending_rolling" || t.status === "rolling") return true;
+  return Boolean(t.rolling_in_at || t.rolling_registered_at);
+}
 const PUB_SELECTED_TASKS = new Set();
 let PUB_PAGE = 1, PUB_PAGE_SIZE = 10, PUB_CURRENT_PAGE_IDS = [];
 function pubIsRemovableTask(t) {
@@ -666,15 +673,17 @@ function renderPubStatusSummary() {
   const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
   if (!allRows.length) { box.innerHTML = ""; return; }
   const cur = $("pub-status-filter")?.value || "";
-  const counts = { "": allRows.length, draft: 0, pending: 0, publishing: 0, done: 0, failed: 0, uncertain: 0 };
+  const counts = { "": allRows.length, draft: 0, pending: 0, publishing: 0, done: 0, failed: 0, uncertain: 0, rolling: 0 };
   for (const t of allRows) {
     if (t.status in counts) counts[t.status]++;
+    if (pubIsRolling(t)) counts.rolling++;
   }
   const items = [
     { v: "", label: "全部", n: counts[""] },
     { v: "draft", label: "草稿", n: counts.draft, tone: "draft" },
     { v: "pending", label: "排队", n: counts.pending, tone: "warn" },
     { v: "publishing", label: "执行中", n: counts.publishing, tone: "info" },
+    { v: "rolling", label: "待滚动登记", n: counts.rolling, tone: "warn" },
     { v: "done", label: "已发布", n: counts.done, tone: "ok" },
     { v: "failed", label: "失败", n: counts.failed, tone: "err" },
     { v: "uncertain", label: "待核对", n: counts.uncertain, tone: "warn" },
@@ -695,7 +704,7 @@ function pubFilteredRows() {
   const exactIds = /^#\d+(?:,\d+)*$/.test(query) ? new Set(query.slice(1).split(",").map(Number)) : null;
   return allRows.filter(t => {
     if (pfFilter && t.platform !== pfFilter) return false;
-    if (filter && t.status !== filter) return false;
+    if (filter === "rolling" ? !pubIsRolling(t) : filter && t.status !== filter) return false;
     if (!query) return true;
     if (exactIds) return exactIds.has(t.id);
     const accObj = (typeof findAnyAccount === "function" && findAnyAccount(t.account_id)) || ACCOUNTS.find(a => a.id === t.account_id);
@@ -1254,6 +1263,10 @@ function renderPublishRows(resetPage = false) {
     if (isPlatformDraft) {
       metaBadges.push(`<span class="pub-badge-mini draft" title="执行后保存到目标平台草稿箱，不公开发布">平台草稿</span>`);
     }
+    if (pubIsRolling(t)) {
+      const rollTitle = "预约时间在平台定时窗口外，已登记入库，窗口滚动进来后自动提交平台预约" + (t.rolling_in_at ? ` · 预计 ${riskTime(t.rolling_in_at)} 进入窗口` : "");
+      metaBadges.push(`<span class="pub-badge-mini warn" title="${esc(rollTitle)}">待滚动登记</span>`);
+    }
     if (t.has_cover) {
       const coverSrc = esc(t.cover_url || `/api/publish/${t.id}/cover`);
       metaBadges.push(`<button type="button" class="pub-cover-chip" title="点击预览自定义封面：${esc(t.cover_name || '')}" onclick="openPubCoverPreview(${t.id}, ${jsArg(t.title || '自定义封面')})"><img class="pub-cover-thumb" src="${coverSrc}" alt="" loading="lazy" onerror="this.style.display='none'"><span>自定义封面</span></button>`);
@@ -1309,7 +1322,7 @@ function renderPublishRows(resetPage = false) {
     <td class="pub-acc-cell"><div class="pub-acc-wrap">${pfBadge}<span class="pub-acc-name" title="${esc(pubAcc)}">${esc(pubAcc)}</span></div></td>
     <td>${mediaCell}</td>
     <td><span class="pub-src-text">${t.source_platform ? esc(PF_NAME[t.source_platform] || t.source_platform) + " 转发" : "手动"}</span></td>
-    <td class="pub-time-cell mut num"><div>${t.scheduled_at ? new Date(t.scheduled_at).toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "尽快"}</div>${t.status === "platform_reserved" && t.platform_scheduled_at ? `<div class="pub-risk-eta" title="已提交到平台定时发布，到点由平台自动发出">${esc(riskTime(t.platform_scheduled_at))} 平台发布</div>` : ""}${t.next_allowed_at ? `<div class="pub-risk-eta" title="预约保持不变，同时等待风控间隔结束 · ${esc(riskTime(t.next_allowed_at))}">风控 ${esc(riskTime(t.next_allowed_at))}</div>` : ""}</td>
+    <td class="pub-time-cell mut num"><div>${t.scheduled_at ? new Date(t.scheduled_at).toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "尽快"}</div>${t.status === "platform_reserved" && t.platform_scheduled_at ? `<div class="pub-risk-eta" title="已提交到平台定时发布，到点由平台自动发出">${esc(riskTime(t.platform_scheduled_at))} 平台发布</div>` : ""}${pubIsRolling(t) && t.rolling_in_at ? `<div class="pub-risk-eta" title="预约时间在平台定时窗口外，已登记入库；窗口滚动进来后自动提交平台预约">${esc(riskTime(t.rolling_in_at))} 滚动登记</div>` : ""}${t.next_allowed_at ? `<div class="pub-risk-eta" title="预约保持不变，同时等待风控间隔结束 · ${esc(riskTime(t.next_allowed_at))}">风控 ${esc(riskTime(t.next_allowed_at))}</div>` : ""}</td>
     <td class="pub-status-cell"><div class="pub-status-row"><span class="pill ${pubStatusPill(t)}">${pubStatusLabel(t)}</span>${cleanErr && t.status !== "failed" ? `<span class="warn-ic" title="${esc(cleanErr)}">${ic("i-info")}</span>` : ""}${resultLink}</div>${statusNoteHtml}</td>
     <td class="acttd"><div class="pub-row-actions">
       ${t.media_count ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('publish',${t.id})">复用素材</button>` : ""}

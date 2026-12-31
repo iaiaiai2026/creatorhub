@@ -68,6 +68,8 @@ _JOYRIDE_SKIP = (
     '#react-joyride-step-0 div[aria-label="Skip"]',
     'button:has-text("跳过")',
     'button:has-text("我知道了")',
+    'button:has-text("知道了")',
+    'button:has-text("确认")',
 )
 _PROGRESS_SEL = (
     '#root-video-publish main .ant-progress',
@@ -583,6 +585,48 @@ async def _primary_publish_button(page, *, save_as_draft: bool = False):
     return None
 
 
+async def _kuaishou_editor_reverted(page) -> bool:
+    """编辑页被平台弹回上传页:描述输入框消失且出现「继续编辑」横幅。"""
+    try:
+        for sel in _DESC_SEL:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                return False
+    except Exception:
+        pass
+    try:
+        banner = page.get_by_text("还有上次未发布的视频", exact=False).first
+        if await banner.count() and await banner.is_visible():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _resume_kuaishou_draft(page, body: str, visibility: str) -> None:
+    """编辑页被弹回后点「继续编辑」回到编辑器,重填描述与可见权限(best-effort)。"""
+    for sel in (
+        'button:has-text("继续编辑")',
+        '[role="button"]:has-text("继续编辑")',
+        'span:has-text("继续编辑")',
+    ):
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=3000)
+                break
+        except Exception:
+            continue
+    if not await _wait_editor(page, 60_000):
+        _log("「继续编辑」后编辑页仍未加载")
+        return
+    await _dismiss_guides(page)
+    await _clear_verify_modal(page)
+    if body:
+        await _fill_first(page, _DESC_SEL, body)
+    await _choose_visibility(page, visibility)
+
+
 async def _kuaishou_cover_preview_src(page) -> str:
     """读取快手表单「封面设置」旁当前缩略图的 src，用于确认自定义封面已刷新。"""
     for img_sel in (
@@ -1003,6 +1047,48 @@ async def _apply_kuaishou_cover(page, cover_path: str, on_stage=None) -> str:
             pass
 
 
+async def _set_allow_download(page, allow: bool) -> bool:
+    """把「互动设置」里的「允许下载此作品」勾选切到 allow_save 指定的状态。
+
+    平台默认勾选(允许下载);2026-12-31 用户要求快手不要允许下载。
+    best-effort:找不到控件或切换失败返回 False,不阻断发布。
+    """
+    for selector in (
+        'label:has-text("允许下载") input[type="checkbox"]',
+        '[class*="checkbox"]:has-text("允许下载") input[type="checkbox"]',
+        'label:has-text("允许下载")',
+    ):
+        try:
+            loc = page.locator(selector)
+            if not await loc.count():
+                continue
+            target = loc.first
+            if not await target.is_visible():
+                continue
+            want_checked = allow
+            checked = None
+            try:
+                checked = await target.is_checked()
+            except Exception:
+                # 非 input(纯 div 勾选)时读 class 判断
+                cls = ((await target.get_attribute("class")) or "").lower()
+                checked = "checked" in cls
+            before = checked
+            if checked != want_checked:
+                await target.scroll_into_view_if_needed(timeout=2000)
+                await target.click(timeout=3000)
+                await human_wait(page, 400)
+                try:
+                    checked = await target.is_checked()
+                except Exception:
+                    pass
+            _log(f"允许下载此作品 → {'勾选' if want_checked else '取消'}(切换前 checked={before})")
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def _is_kuaishou_draft_path(path: str) -> bool:
     path_l = str(path or "").lower()
     if not path_l.startswith("/rest/cp/works/"):
@@ -1036,23 +1122,35 @@ async def _apply_schedule(page, schedule_at: datetime) -> bool:
     """Best-effort 驱动「定时发布」控件；失败返回 False 由调用方回退立即发布。"""
     when = schedule_at.strftime("%Y-%m-%d %H:%M")
     try:
-        candidates = page.locator(
-            'label, [role="radio"], [class*="radio"], [class*="checkbox"], span, div'
-        )
-        count = await candidates.count()
+        # 宽选择器 + 60 上限扫不到:DOM 前几十个全是导航/装饰节点,「定时发布」
+        # 单选在表单后段。收窄为 radio/label 类元素(对齐 douyin 版做法)。
+        # 「定时发布」radio 可能被新手引导遮挡(2026-12-31 用户确认:快手有定时
+        # 发布功能,之前找不到是引导层挡住、需点掉引导的确认才能用),先点掉
+        # 引导再扫;扫空则再点一次引导、稍候重扫一轮。
+        await _dismiss_guides(page)
         clicked = False
-        for index in range(min(count, 60)):
-            candidate = candidates.nth(index)
-            try:
-                if not await candidate.is_visible():
+        for attempt in range(2):
+            if attempt:
+                await _dismiss_guides(page)
+                await human_wait(page, 600)
+            candidates = page.locator(
+                '[class*="radio"], label:has-text("定时发布"), [role="radio"]'
+            )
+            count = await candidates.count()
+            for index in range(min(count, 60)):
+                candidate = candidates.nth(index)
+                try:
+                    if not await candidate.is_visible():
+                        continue
+                    text = ((await candidate.inner_text()) or "").strip()
+                except Exception:
                     continue
-                text = ((await candidate.inner_text()) or "").strip()
-            except Exception:
-                continue
-            if "定时发布" in text and len(text) <= 20:
-                await candidate.scroll_into_view_if_needed(timeout=2000)
-                await candidate.click(timeout=3000)
-                clicked = True
+                if "定时发布" in text and len(text) <= 20:
+                    await candidate.scroll_into_view_if_needed(timeout=2000)
+                    await candidate.click(timeout=3000)
+                    clicked = True
+                    break
+            if clicked:
                 break
         if not clicked:
             _log("未找到「定时发布」控件，回退立即发布")
@@ -1237,8 +1335,9 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
             if not await _choose_visibility(page, visibility):
                 await _dump(page, "visibility-failed")
                 return False, "", f"未能设置快手查看权限({visibility})，已停止提交以保留你的权限设置"
-            # 当前快手图文页未提供稳定的“允许下载”控件；保留参数兼容队列模型。
-            _ = allow_save
+            # 「允许下载此作品」平台默认勾选;按任务的 allow_save 切换。
+            if not await _set_allow_download(page, allow_save):
+                _log("未找到「允许下载」控件，沿用平台默认")
             await human_wait(page, 700)
 
             upload_wait_ms = (
@@ -1266,18 +1365,33 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
         sched_requested = platform_schedule_at is not None and not save_as_draft
         if sched_requested:
             await _notify_stage(on_stage, "正在设置定时发布…")
-            if await _apply_schedule(page, platform_schedule_at):
-                submitted["sched"] = True
+            if not await _apply_schedule(page, platform_schedule_at):
+                # 定时控件失败不再直接点发布(#78 提前一天的根因):
+                # 退回本地预约队列,保留 scheduled_at 等重试。
+                await _dump(page, "sched-failed")
+                return False, "", (
+                    "sched_fallback:平台定时发布设置失败,"
+                    "退回本地预约队列等待重试(未点击发布)"
+                )
+            submitted["sched"] = True
             await human_wait(page, 800)
 
         await _dismiss_guides(page)
         action_label = "存草稿" if save_as_draft else "发布"
         await _notify_stage(on_stage, f"正在准备点击「{action_label}」…")
         button = None
+        draft_resumed = False
         for _index in range(90):
             button = await _primary_publish_button(page, save_as_draft=save_as_draft)
             if button is not None:
                 break
+            # 平台可能中途把编辑页弹回上传页(「还有上次未发布的视频」横幅出现、
+            # 描述输入框消失);点「继续编辑」回编辑器重填描述与可见权限,
+            # 否则发布按钮永远不出现,90 轮空转。
+            if not draft_resumed and _index >= 4 and await _kuaishou_editor_reverted(page):
+                draft_resumed = True
+                _log("编辑页被平台弹回上传页，点击「继续编辑」恢复草稿")
+                await _resume_kuaishou_draft(page, body, visibility)
             await human_wait(page, 1000)
         if button is None:
             await _dump(page, "no-draft-button" if save_as_draft else "no-publish-button")

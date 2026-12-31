@@ -584,6 +584,18 @@ class CommentRuleRunnerMixin:
                 .where(CommentTask.status.in_(_ACTIVE_QUOTA_STATUSES))
             ).all())
 
+            # canceled 是用户主动取消(不想回这条/回过了),不算 dup——否则同一条
+            # 评论永远卡在「已生成过」里无法再被规则重新发现。failed/uncertain
+            # 仍算 dup:它们是引擎侧未完成的尝试,重跑会重复灌队。
+            canceled_keys = {
+                (row[0], row[1])
+                for row in s.exec(
+                    select(CommentTask.aweme_id, CommentTask.target_comment_id)
+                    .where(CommentTask.rule_id == rule_id)
+                    .where(CommentTask.status == "canceled")
+                ).all()
+            }
+
             # 读取近期已生成文案用于 AI 避重
             recent_rows = s.exec(
                 select(CommentTask.content)
@@ -622,7 +634,7 @@ class CommentRuleRunnerMixin:
                     skip["cap"] += 1
                     continue
                 key = (c["aweme_id"], c.get("target_comment_id", ""))
-                if key in existing:
+                if key in existing and key not in canceled_keys:
                     skip["dup"] += 1
                     continue
                 if rf["mode"] == "auto_comment" and c["aweme_id"] in acct_commented:

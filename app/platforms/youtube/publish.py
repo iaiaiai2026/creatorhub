@@ -863,6 +863,13 @@ async def publish_youtube(
         if platform_schedule_at is not None:
             await _notify_stage(on_stage, "正在设置定时发布…")
             sched_applied = await _apply_schedule(page, platform_schedule_at)
+            if not sched_applied:
+                # 定时控件失败不再直接点发布(#78 提前一天的根因):
+                # 退回本地预约队列,保留 scheduled_at 等重试。
+                return False, "", (
+                    "sched_fallback:平台定时发布设置失败,"
+                    "退回本地预约队列等待重试(未点击发布)"
+                )
             if sched_applied:
                 await human_wait(page, 800)
 

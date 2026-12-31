@@ -26,6 +26,7 @@ from app.profiles import (
 )
 from app.services import metadata as metadata_service
 from app.services import proxies as proxies_service
+from app.services.proxies import _mask_proxy, _proxy_geo  # noqa: F401 - 兼容快照测试:main._proxy_geo 需与本模块解析一致
 
 router = APIRouter()
 
@@ -289,7 +290,7 @@ async def _detect_proxy(raw: str, options: ProxyInputOptions | None = None) -> d
     sch, auth_mode, url = found
     is_socks = sch.startswith("socks")
     browser_ok = True  # 内置 Socks5AuthRelay 与 HttpProxyAuthRelay 原生支持带账密 SOCKS5 / HTTP 代理
-    geo = await proxies_service._proxy_geo(url)              # 经该代理查出口 IP 归属地
+    geo = await _proxy_geo(url)                              # 经该代理查出口 IP 归属地
     return {
         "ok": True, "scheme": sch, "auth": auth_mode,
         "recommend": url, "browser_ok": browser_ok, "tried": tried,
@@ -680,7 +681,7 @@ async def test_proxy_entry(pid: int):
             raise HTTPException(404, "代理不存在")
         url = p.url
     ok, detail = await _probe_proxy(url)
-    geo = await proxies_service._proxy_geo(url) if ok else None
+    geo = await _proxy_geo(url) if ok else None
     geo_text = _geo_text(geo)
     affected_ids: list[int] = []
     with get_session() as s:

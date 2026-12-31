@@ -1567,8 +1567,13 @@ async def publish_xhs_browser(
                         on_stage,
                         f"定时发布已设置：{platform_schedule_at:%Y-%m-%d %H:%M}")
                 else:
-                    _log.warning(
-                        "小红书定时发布控件驱动失败，回退立即发布")
+                    # 定时控件失败不再直接点发布(#78 提前一天的根因):
+                    # 退回本地预约队列,保留 scheduled_at 等重试。
+                    _log.warning("小红书定时发布控件驱动失败，退回本地预约队列等待重试")
+                    return XhsWriteOutcome("failed", error=(
+                        "sched_fallback:平台定时发布设置失败,"
+                        "退回本地预约队列等待重试(未点击发布)"
+                    ))
 
             action_label = "暂存离开" if save_as_draft else "发布"
             submit_group = "publish.draft" if save_as_draft else "publish.submit"

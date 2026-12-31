@@ -82,12 +82,35 @@ async function daLoadEngineStrip() {
     const data = await api("/api/settings/engine", { quiet: true });
     const v = (data && data.values) || {};
     const on = v.auto_danmaku_enabled !== false;
-    desc.textContent =
-      `${on ? "已开启" : "已关闭"} · 每批 ${Number(v.auto_danmaku_batch_min ?? 40)}–${Number(v.auto_danmaku_batch_max ?? 50)} 条` +
-      ` · 现有弹幕低于 ${Number(v.auto_danmaku_min_count ?? 5)} 条才补 · 每账号约每 ${daFmtInterval(v.auto_danmaku_interval_seconds ?? 1800)}检查一次当日新作品。` +
-      `引擎自动补发的条数与下方「生成条数」相互独立。`;
+    const box = $("da-auto-enabled");
+    if (box) box.checked = on;
+    daEngineStripDesc(desc, on, v);
   } catch (e) {
     desc.textContent = "读取失败(引擎默认:每批 40–50 条、低于 5 条才补、每 30 分钟检查);可点右侧按钮到「采集与运行」核对。";
+  }
+}
+
+function daEngineStripDesc(desc, on, v) {
+  v = v || {};
+  desc.textContent =
+    `${on ? "已开启" : "已关闭"} · 每批 ${Number(v.auto_danmaku_batch_min ?? 40)}–${Number(v.auto_danmaku_batch_max ?? 50)} 条` +
+    ` · 现有弹幕低于 ${Number(v.auto_danmaku_min_count ?? 5)} 条才补 · 每账号约每 ${daFmtInterval(v.auto_danmaku_interval_seconds ?? 1800)}检查一次当日新作品。` +
+    `引擎自动补发的条数与下方「生成条数」相互独立。`;
+}
+
+async function daToggleAutoEnabled(box) {
+  const desc = $("da-engine-desc");
+  try {
+    await api("/api/settings/engine", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_danmaku_enabled: box.checked }),
+    });
+    daEngineStripDesc(desc, box.checked, null);
+    toast(box.checked ? "已开启每日自动补弹幕" : "已关闭每日自动补弹幕", "ok");
+  } catch (e) {
+    box.checked = !box.checked;   // 保存失败:回滚开关
+    toast("开关保存失败:" + (e && e.message ? e.message : e), "err");
   }
 }
 

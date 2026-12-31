@@ -45,6 +45,7 @@ from app.platforms.xhs import (
 from app.risk import OperationKind, RiskCategory, classify_platform_error, network_key
 from app.services import thumb_cache
 from app.services.login_sessions import has_active_open_browser
+
 from app.services.session_keepalive import (
     _cookies_meaningfully_changed,
     _parse_state_dict,
@@ -514,19 +515,21 @@ class HealthProbeMixin:
                                 profile = await client.fetch_self_profile()
                             if profile:
                                 u, err = profile, ""
-                                exported = client.export_storage_state()
-                                changed = _cookies_meaningfully_changed(
-                                    _parse_state_dict(dy_base_state)["cookies"],
-                                    exported.get("cookies") or [],
-                                )
-                                if sync_api(
-                                    aid, "douyin", exported, changed,
-                                    expected_state=state,
-                                    scope="read",
-                                    note="抖音 API 响应 Cookie/msToken 已续期同步",
-                                ):
-                                    cookie_refreshed = True
-                                    keepalive_notes.append("抖音 API Cookie 已同步")
+                                export_state = getattr(client, "export_storage_state", None)
+                                if export_state is not None:
+                                    exported = export_state()
+                                    changed = _cookies_meaningfully_changed(
+                                        _parse_state_dict(dy_base_state)["cookies"],
+                                        exported.get("cookies") or [],
+                                    )
+                                    if sync_api(
+                                        aid, "douyin", exported, changed,
+                                        expected_state=state,
+                                        scope="read",
+                                        note="抖音 API 响应 Cookie/msToken 已续期同步",
+                                    ):
+                                        cookie_refreshed = True
+                                        keepalive_notes.append("抖音 API Cookie 已同步")
                             else:
                                 u, err = {}, client.last_error or "empty_response"
                         except Exception as exc:
@@ -2018,3 +2021,18 @@ class HealthProbeMixin:
                 snap.total_comment = sum((w.get("comment_count") or 0) for w in items)
                 snap.total_play = sum((w.get("play_count") or 0) for w in items)
             s.add(snap); s.commit()
+
+
+# 快照测试兼容：测试 patch monitor.DouyinClient / monitor.fetch_* 等名字，
+# 本模块内解析的模块全局需与 monitor 命名空间共享绑定（见 app.engine._alias）。
+# 放在文件末尾：此时 HealthProbeMixin 已定义，替换 sys.modules 条目不丢类。
+import sys as _sys
+from app.engine._alias import make_alias_module as _make_alias
+import app.engine.monitor as _monitor_ns
+
+_make_alias(_sys.modules[__name__], {
+    "DouyinClient": _monitor_ns,
+    "fetch_self_profile": _monitor_ns,
+    "fetch_xhs_self_profile": _monitor_ns,
+    "fetch_tiktok_self_profile": _monitor_ns,
+})

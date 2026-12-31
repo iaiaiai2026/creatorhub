@@ -44,6 +44,13 @@ def allowed_download_url(url):
                      and parts.path.startswith(f"/{REPOSITORY}/releases/download/"))))
 
 
+class ReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):  # noqa: F401 - 快照测试引用的重定向校验器
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_download_url(newurl):
+            raise ValueError("更新下载地址校验失败。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def open_asset(url, offset=0, *, proxy_mode="auto", proxy_url=""):
     if not allowed_download_url(url):
         raise ValueError("更新下载地址校验失败。")

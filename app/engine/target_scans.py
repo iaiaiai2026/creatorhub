@@ -999,3 +999,12 @@ class TargetScanMixin:
                 t.last_error = msg
                 s.add(t); s.commit()
         return {"ok": False, "new": 0, "error": msg, "skipped": True}
+
+
+# 快照测试兼容：测试 patch monitor.fetch_videos，本模块内解析的模块全局
+# 需与 monitor 命名空间共享绑定（见 app.engine._alias）。
+import sys as _sys
+from app.engine._alias import make_alias_module as _make_alias
+import app.engine.monitor as _monitor_ns
+
+_make_alias(_sys.modules[__name__], {"fetch_videos": _monitor_ns})

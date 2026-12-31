@@ -841,3 +841,16 @@ def _target_dict(
         "next_auto_run_at": utc_iso(row_deadline(t, app_runtime.cfg, kind="monitor")),
         "last_error": t.last_error,
     }
+
+
+# 快照测试兼容：测试 patch main.resolve_sec_uid / main.xhs_resolve_user /
+# main.resolve_ks_user_id，本模块内解析的模块全局需与 main 命名空间共享绑定。
+import sys as _sys
+from app.engine._alias import make_alias_module as _make_alias
+import app.main as _main_ns
+
+_make_alias(_sys.modules[__name__], {
+    "resolve_sec_uid": _main_ns,
+    "xhs_resolve_user": _main_ns,
+    "resolve_ks_user_id": _main_ns,
+})

@@ -38,6 +38,8 @@ PROFILE_FEED_API = "/rest/v/profile/feed"
 SEARCH_FEED_API = "/rest/v/search/feed"
 PROFILE_URL = "https://www.kuaishou.com/profile/{uid}"
 PHOTO_URL = "https://www.kuaishou.com/short-video/{pid}"
+# 回复模式走创作服务平台评论管理页(实测 ?photoId= 直接选中对应作品)
+CP_COMMENT_URL = "https://cp.kuaishou.com/article/comment?photoId={pid}"
 SEARCH_URL = "https://www.kuaishou.com/search/video?searchKey={keyword}"
 
 # 快手新版页面把作品流/评论区放在可滚容器里；只读定位主内容区最大可滚容器包围盒，
@@ -1365,15 +1367,53 @@ _COMMENT_SUBMIT = [
     '.submit-btn',
     'span:has-text("发送")',
 ]
+# 回复模式(实测 2026-12):回复按钮在创作服务平台 cp.kuaishou.com/article/comment,
+# 普通作品页 www.kuaishou.com/short-video 只有 setting-entry 三个点、没有「回复」。
+# ?photoId= 参数直接选中对应作品;评论容器 div.comment-item,行内「回复」按钮
+# .comment-content__btns__btn(内含 .btn-icon.icon-reply),点开后行内出现
+# .comment-input(contenteditable,placeholder="回复 X:"),提交按钮 .comment-btn.sure-btn(文本「确认」)。
+_COMMENT_CP_ITEMS = [
+    '.auto-load-list .comment-item',
+    'div.comment-item',
+    '[class*="comment-item"]',
+]
+_COMMENT_CP_NICK = ['.comment-content__username', '[class*="username"]']
+_COMMENT_CP_REPLY = ['.icon-reply', '[class*="reply" i]']
+_COMMENT_CP_EDITOR = ['.comment-input[contenteditable="true"]', '[contenteditable="true"]']
+_COMMENT_CP_SUBMIT = ['.comment-btn.sure-btn', 'button:has-text("确认")', '.sure-btn']
+# 回退:作品页 DOM 选择器(cp 页定位失败时用;实测 [class*="comment-item"] 会命中子元素)
+_COMMENT_ITEMS = [
+    'div.comment-item',
+    '[data-e2e="comment-item"]',
+    '[class*="comment-item"]',
+    '[class*="commentItem"]',
+    '[class*="CommentItem"]',
+    '[class*="mainComment"]',
+    '[class*="comment-main"]',
+]
+_REPLY_TEXT = ['回复', 'Reply']          # 条目内回复按钮的可点文本(逐个尝试)
+_REPLY_EXPAND_RE = [                    # 折叠回复的展开按钮文本
+    re.compile(r'展开\s*\d+\s*条回复'),
+    re.compile(r'展开.*回复'),
+    re.compile(r'查看.*回复'),
+    re.compile(r'更多回复'),
+]
 
 
 async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str,
                           content: str, reply_to_text: str = "", headed: bool = True,
-                          settle_ms: int = 1800, timeout_ms: int = 12000
+                          settle_ms: int = 1800, timeout_ms: int = 12000,
+                          reply_to_nick: str = "", on_submit=None
                           ) -> Tuple[bool, str]:
-    """用账号持久 profile(已含登录态)打开作品页,在评论框输入并发送。
+    """用账号持久 profile(已含登录态)打开作品页/评论管理页,输入并发送评论。
     headed=True:弹真实窗口(写操作有头更稳,且能手动过验证码)。
-    返回 (ok, error)。⚠️ 选择器随快手改版可能失效,集中在 _COMMENT_INPUT/_COMMENT_SUBMIT。"""
+    reply_to_text/reply_to_nick 非空:回复模式——实测「回复」按钮只在创作服务
+    平台(cp.kuaishou.com/article/comment?photoId=)上出现,作品页 DOM 没有;
+    先在 cp 评论管理页定位目标评论,点行内「回复」打开内联输入框(提交接口
+    /rest/cp/creator/comment/add);cp 页未命中再回退作品页顶层评论框。
+    on_submit:点击发送前调用一次(与 xhs/bili 同角色,标记不可重试边界)。
+    返回 (ok, error)。⚠️ 选择器随快手改版可能失效,集中在 _COMMENT_INPUT/
+    _COMMENT_SUBMIT/_COMMENT_CP_*/_COMMENT_ITEMS/_REPLY_*。"""
     content = (content or "").strip()
     if not content:
         return False, "空文案"
@@ -1386,13 +1426,13 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
     # 拦截评论提交接口。快手评论读取走 REST v2(/rest/v/photo/comment/list),
     # 提交大概率是同族的 /rest/v/photo/comment/add(result==1 表示成功);
     # 同时兜底 graphql 的 visionAddComment mutation。⚠️ add 端点名需真机抓包确认。
-    pub = {"seen": False, "ok": False, "msg": ""}
+    pub = {"seen": False, "ok": False, "msg": "", "url": "", "kind": ""}
 
     async def on_response(resp):
         if pub["seen"]:
             return
         url = resp.url
-        is_rest_add = "/rest/v/photo/comment/add" in url or "/comment/add" in url
+        is_rest_add = "/comment/add" in url   # cp 页 /rest/cp/creator/comment/add 与作品页 /rest/v/photo/comment/add 同后缀
         if not is_rest_add and GRAPHQL_API not in url:
             return
         try:
@@ -1401,6 +1441,7 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
             return
         if is_rest_add:           # REST v2:顶层 result==1 即成功
             pub["seen"] = True
+            pub["url"] = url
             pub["ok"] = data.get("result") in (1, "1")
             pub["msg"] = data.get("error_msg") or data.get("errorMsg") or ""
             return
@@ -1409,45 +1450,345 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
             if key in d:
                 r = d[key] or {}
                 pub["seen"] = True
+                pub["url"] = url
                 pub["ok"] = (r.get("result") in (1, "1", None)) and not r.get("errorMsg")
                 pub["msg"] = r.get("errorMsg") or ""
                 break
 
     page.on("response", on_response)
     try:
-        await page.goto(PHOTO_URL.format(pid=photo_id),
-                        wait_until="domcontentloaded", timeout=30000)
+        reply_mode = bool((reply_to_text or "").strip() or (reply_to_nick or "").strip())
+        # 回复模式优先去创作服务平台评论管理页(?photoId= 直接选中对应作品);
+        # cp 页定位失败再回退作品页顶层评论框(见下方回退逻辑)。
+        nav_url = (CP_COMMENT_URL.format(pid=photo_id) if reply_mode
+                   else PHOTO_URL.format(pid=photo_id))
+        await page.goto(nav_url, wait_until="domcontentloaded", timeout=30000)
         await human_wait(page, settle_ms)
+        _log.info("快手回复导航诊断: reply=%s url=%s",
+        bool(reply_mode), page.url)
         if "passport" in page.url or "/login" in page.url:
             return False, "logged_out:账号未登录,无法发评论"
+        # cp 页未登录会重定向到 www 首页/passport;明确回退作品页并记诊断
+        if reply_mode and "article/comment" not in page.url:
+            _log.warning("快手回复 cp 页被重定向(可能未登录创作平台): url=%s,回退作品页",
+                         page.url)
+            await page.goto(PHOTO_URL.format(pid=photo_id),
+                            wait_until="domcontentloaded", timeout=30000)
+            await human_wait(page, settle_ms)
 
         try:
             await human_scroll(page, distance=520, settle=False)
-            await page.wait_for_selector(",".join(_COMMENT_INPUT), timeout=8000,
-                                         state="attached")
+            if not reply_mode:      # 回复模式用 cp 页自己的容器/输入框
+                await page.wait_for_selector(",".join(_COMMENT_INPUT), timeout=8000,
+                                             state="attached")
         except Exception:
             pass
 
         editor = None
-        for sel in _COMMENT_INPUT:
-            loc = page.locator(sel).first
+        # 回复模式:在评论区找到目标评论,点它的「回复」打开内联输入框。
+        # 表情在 inner_text 里可能是空/占位对不上 → 归一成 @E 再匹配;
+        # 正文匹配不中再用昵称兜底;折叠回复先点「展开」再搜一轮。
+        if (reply_to_text or "").strip() or (reply_to_nick or "").strip():
+            def _norm(text: str) -> str:
+                t = re.sub(r"\[[^\[\]]{1,12}\]", "@E", text or "")
+                t = re.sub(r"[\U0001F300-\U0001FAFF☀-➿️]", "@E", t)
+                return re.sub(r"\s+", "", t)[:40]
+
+            _needle = _norm(reply_to_text)
+            _nick = (reply_to_nick or "").strip()
+
+            async def _find_comment_item():
+                # 一轮:正文 needle;二轮:昵称(快手表情节点可能无字符,昵称最稳)
+                items_sel = None
+                for sel in _COMMENT_ITEMS:
+                    try:
+                        n = await page.locator(sel).count()
+                    except Exception:
+                        continue
+                    if n:
+                        items_sel = sel
+                        break
+                if items_sel is None:
+                    return None
+                for pass_i in range(2):
+                    try:
+                        items = await page.locator(items_sel).all()
+                    except Exception:
+                        return None
+                    for it in items:
+                        try:
+                            txt = _norm(await it.inner_text())
+                        except Exception:
+                            continue
+                        if pass_i == 0:
+                            if _needle and _needle in txt:
+                                return it
+                        elif _nick and _nick in txt:
+                            return it
+                return None
+
+            async def _click_reply_btn(item):
+                # 条目内「回复」按钮:先按类名,再按文本(精确→模糊)
+                for loc in (item.locator('[class*="reply" i]').first,
+                            item.get_by_text("回复", exact=True).first,
+                            item.get_by_text("回复", exact=False).first,
+                            item.get_by_text("Reply", exact=False).first):
+                    try:
+                        if await loc.count() and await loc.is_visible():
+                            await DEFAULT_HUMAN_ENGINE.click_locator(
+                                loc, page=page, timeout=3000)
+                            return True
+                    except Exception:
+                        continue
+                return False
+
+            async def _find_cp_comment_item():
+                # cp 评论管理页:一轮正文 needle,二轮昵称(表情节点可能无字符)
+                items_sel = None
+                for sel in _COMMENT_CP_ITEMS:
+                    try:
+                        if await page.locator(sel).count():
+                            items_sel = sel
+                            break
+                    except Exception:
+                        continue
+                if items_sel is None:
+                    return None
+                for pass_i in range(2):
+                    try:
+                        items = await page.locator(items_sel).all()
+                    except Exception:
+                        return None
+                    for it in items:
+                        txt = ""
+                        for nsel in _COMMENT_CP_NICK:
+                            try:
+                                nick_loc = it.locator(nsel).first
+                                if await nick_loc.count():
+                                    txt += await nick_loc.inner_text()
+                                    break
+                            except Exception:
+                                continue
+                        try:
+                            txt += await it.inner_text()
+                        except Exception:
+                            pass
+                        txt = _norm(txt)
+                        if pass_i == 0:
+                            if _needle and _needle in txt:
+                                return it
+                        elif _nick and _nick in txt:
+                            return it
+                return None
+
+            async def _cp_click_reply_btn(item):
+                # cp 条目内「回复」:先按 .icon-reply 类名,再按按钮文本
+                for sel in _COMMENT_CP_REPLY:
+                    try:
+                        loc = item.locator(sel).first
+                        if await loc.count() and await loc.is_visible():
+                            await DEFAULT_HUMAN_ENGINE.click_locator(
+                                loc, page=page, timeout=3000)
+                            return True
+                    except Exception:
+                        continue
+                for t in _REPLY_TEXT:
+                    try:
+                        loc = item.locator('.comment-content__btns__btn',
+                                             has_text=t).first
+                        if await loc.count() and await loc.is_visible():
+                            await DEFAULT_HUMAN_ENGINE.click_locator(
+                                loc, page=page, timeout=3000)
+                            return True
+                    except Exception:
+                        continue
+                return False
+
             try:
-                if await loc.count():
-                    editor = loc
-                    break
-            except Exception:
-                continue
+                expanded_clicked = False
+                scrolled = False
+                found_item = False
+                # 第一优先:创作服务平台评论管理页(?photoId= 已选中对应作品)。
+                if "article/comment" in page.url:
+                    _log.info("快手回复 cp 页诊断: items=%s",
+                                    await page.locator(_COMMENT_CP_ITEMS[0]).count())
+                    try:
+                        _dump = await page.evaluate("""() => [...document.querySelectorAll('.auto-load-list .comment-item')].map(e => ((e.innerText||'').replace(/\\s+/g, ' ')).slice(0,40))""")
+                        _log.info("快手回复 cp 页条目明细: %s", _dump)
+                    except Exception:
+                        pass
+                    item = await _find_cp_comment_item()
+                    if item is not None:
+                        found_item = True
+                        if not await _cp_click_reply_btn(item):
+                            _log.warning("快手回复未点到「回复」按钮: photo=%s", photo_id)
+                            found_item = False
+                        else:
+                            await human_wait(page, 800)
+                            for esel in _COMMENT_CP_EDITOR:
+                                eloc = page.locator(esel).last
+                                try:
+                                    if await eloc.count() and await eloc.is_visible():
+                                        editor = eloc
+                                        break
+                                except Exception:
+                                    continue
+                    else:
+                        # cp 页未命中:可能目标在未加载的评论里,滚动一轮再试
+                        _log.info("快手回复 cp 页未命中,准备滚动重找: photo=%s", photo_id)
+                        if not scrolled:
+                            scrolled = True
+                            await _ks_human_scroll(page, distance=600)
+                            await human_wait(page, 900)
+                            item = await _find_cp_comment_item()
+                            _log.info("快手回复 cp 页滚动后重找: item=%s", item is not None)
+                            if item is not None:
+                                found_item = True
+                                if await _cp_click_reply_btn(item):
+                                    await human_wait(page, 800)
+                                    for esel in _COMMENT_CP_EDITOR:
+                                        eloc = page.locator(esel).last
+                                        try:
+                                            if await eloc.count() and await eloc.is_visible():
+                                                editor = eloc
+                                                break
+                                        except Exception:
+                                            continue
+                        else:
+                            # cp 页两轮未命中:记诊断(页面上的评论者),再回退作品页
+                            diag = ""
+                            try:
+                                diag = await page.evaluate(
+                                    """() => {
+                                      const sels = %s;
+                                      let out = [];
+                                      for (const s of sels) {
+                                        out = [...document.querySelectorAll(s)]
+                                          .map(e => (e.innerText || '').replace(/\\s+/g, ' ').slice(0, 30));
+                                        if (out.length) break;
+                                      }
+                                      return out.slice(0, 10).join(' || ');
+                                    }""" % json.dumps(_COMMENT_CP_ITEMS))
+                            except Exception:
+                                diag = ""
+                            _log.warning(
+                                "快手回复 cp 页未命中目标评论: photo=%s needle=%s nick=%s 页面上的评论=%s",
+                                photo_id, _needle, _nick, str(diag)[:400])
+
+                # 第二优先:cp 页未命中时回退作品页 DOM 定位(重新打开作品页)
+                if not found_item and "article/comment" in page.url:
+                    await page.goto(PHOTO_URL.format(pid=photo_id),
+                                    wait_until="domcontentloaded", timeout=30000)
+                    await human_wait(page, settle_ms)
+                    try:
+                        await human_scroll(page, distance=520, settle=False)
+                    except Exception:
+                        pass
+                    for _round in range(2):
+                        item = await _find_comment_item()
+                        if item is None:
+                            # 目标可能在折叠回复里:点开展开按钮再搜一轮
+                            expanded = False
+                            for rx in _REPLY_EXPAND_RE:
+                                try:
+                                    ex = page.locator(f'text=/{rx.pattern}/').first
+                                    if await ex.count():
+                                        await DEFAULT_HUMAN_ENGINE.click_locator(
+                                            ex, page=page, timeout=3000)
+                                        expanded = True
+                                        expanded_clicked = True
+                                        break
+                                except Exception:
+                                    continue
+                            if not expanded:
+                                if not scrolled:
+                                    # 评论区未加载全:先滚动加载一轮再找
+                                    scrolled = True
+                                    await _ks_human_scroll(page, distance=600)
+                                    await human_wait(page, 900)
+                                    continue
+                                break
+                            await human_wait(page, 1000)
+                            continue
+                        found_item = True
+                        if not await _click_reply_btn(item):
+                            _log.warning("快手回复未点到「回复」按钮: photo=%s", photo_id)
+                            break
+                        await human_wait(page, 800)
+                        editor = page.locator('[contenteditable="true"]').last
+                        if not await editor.count():
+                            editor = page.locator('textarea').last
+                            if not await editor.count():
+                                editor = None
+                        break
+                    else:
+                        # 两轮都没命中:回退顶层评论框,记诊断(条目文本前缀)
+                        diag = ""
+                        try:
+                            diag = await page.evaluate(
+                            """() => {
+                              const sels = %s;
+                              let out = [];
+                              for (const s of sels) {
+                                out = [...document.querySelectorAll(s)]
+                                  .map(e => (e.innerText || '').replace(/\\s+/g, ' ').slice(0, 30));
+                                if (out.length) break;
+                              }
+                              return out.slice(0, 10).join(' || ');
+                            }""" % json.dumps(_COMMENT_ITEMS))
+                        except Exception:
+                            diag = ""
+                        _log.warning(
+                            "快手回复未命中目标评论(回退顶层): photo=%s needle=%s nick=%s 页面上的评论=%s",
+                            photo_id, _needle, _nick, str(diag)[:400])
+                reply_trace = {
+                    "mode": "reply",
+                    "found_item": found_item,
+                    "inline_editor": editor is not None,
+                    "expanded_clicked": expanded_clicked,
+                    "cp_page": "article/comment" in str(getattr(page, "url", "")),
+                }
+            except Exception as e:
+                editor = None
+                _log.warning("快手回复定位异常: photo=%s err=%r", photo_id, e)
+                reply_trace = {"mode": "reply", "found_item": False,
+                               "inline_editor": False, "error": repr(e)}
+        else:
+            reply_trace = {"mode": "top_level"}
+
+        if editor is None:
+            for sel in _COMMENT_INPUT:
+                loc = page.locator(sel).first
+                try:
+                    if await loc.count():
+                        editor = loc
+                        break
+                except Exception:
+                    continue
         if editor is None:
             return False, "未找到评论输入框(评论区可能未加载/被关闭/页面改版)"
+        # 定位/提交诊断:回复模式下最终用的是内联框还是顶层框,随任务日志落盘
+        if reply_trace.get("mode") == "reply":
+            _log.info(
+                "快手回复链路诊断: photo=%s 定位=%s 内联框=%s 展开过=%s cp页=%s",
+                photo_id,
+                "命中" if reply_trace.get("found_item") else "未命中(回退顶层)",
+                reply_trace.get("inline_editor"),
+                reply_trace.get("expanded_clicked"),
+                reply_trace.get("cp_page"),
+            )
 
         await DEFAULT_HUMAN_ENGINE.type_text(editor, content, page=page, timeout=timeout_ms)
         await human_wait(page, 500)
 
         sent = False
-        for sel in _COMMENT_SUBMIT:
+        submit_sels = list(_COMMENT_CP_SUBMIT) + list(_COMMENT_SUBMIT)             if reply_trace.get("inline_editor") else list(_COMMENT_SUBMIT)
+        for sel in submit_sels:
             try:
                 btn = page.locator(sel).first
                 if await btn.count() and await btn.is_enabled():
+                    if on_submit is not None:
+                        on_submit()
                     await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=3000)
                     sent = True
                     break
@@ -1455,6 +1796,8 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
                 continue
         if not sent:
             try:
+                if on_submit is not None:
+                    on_submit()
                 await page.keyboard.press("Enter")
                 sent = True
             except Exception:
@@ -1462,10 +1805,19 @@ async def post_ks_comment(mgr: BrowserManager, identity: Identity, photo_id: str
         if not sent:
             return False, "未找到发送按钮且回车提交失败"
 
+        # 诊断:定位成功但提交回包缺失 → 定位失败/提交失败可区分
+        reply_trace["submit_clicked"] = sent
         for _ in range(27):       # 等提交接口回包,最多 ~8s
             if pub["seen"]:
                 break
             await human_wait(page, 300)
+
+        reply_trace["submit_seen"] = pub["seen"]
+        reply_trace["submit_ok"] = pub["ok"]
+        reply_trace["submit_url"] = pub.get("url", "")
+        _log.info(
+            "快手评论提交诊断: photo=%s trace=%s",
+            photo_id, json.dumps(reply_trace, ensure_ascii=False))
 
         if pub["seen"]:
             if pub["ok"]:

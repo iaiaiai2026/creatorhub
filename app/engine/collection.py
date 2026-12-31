@@ -11,7 +11,18 @@ from sqlalchemy import func
 from sqlmodel import select
 
 from app.db import get_session
-from app.engine.collection_helpers import _author_id, _collection_content_matches, _collection_should_download, _loads_keywords, _sort_ks_search_items, _xhs_count
+from app.engine.collection_helpers import (  # noqa: F401 - helper re-export for snapshot tests
+    _author_id,
+    _collection_content_matches,
+    _collection_should_download,
+    _content_error_after_download,
+    _loads_keywords,
+    _sort_ks_search_items,
+    _sort_xhs_search_items,
+    _tiktok_download_session,
+    _xhs_content_matches,
+    _xhs_count,
+)
 from app.models import KeywordCollectionComment, KeywordCollectionContent, KeywordCollectionJob
 from app.progress_hub import progress_hub
 from app.platforms.bilibili import BilibiliClient, parse_bili_aweme

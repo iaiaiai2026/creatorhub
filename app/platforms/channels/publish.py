@@ -2555,8 +2555,15 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
         sched_requested = platform_schedule_at is not None and not submit_mode["save_as_draft"]
         if sched_requested:
             await _notify_stage(on_stage, "正在设置定时发表…")
-            if await _apply_schedule(page, platform_schedule_at):
-                submitted["sched"] = True
+            if not await _apply_schedule(page, platform_schedule_at):
+                # 定时控件失败不再直接点发表(#78 提前一天的根因):
+                # 退回本地预约队列,保留 scheduled_at 等重试。
+                await _dump_channels(page, "sched-failed")
+                return False, "", (
+                    "sched_fallback:平台定时发表设置失败,"
+                    "退回本地预约队列等待重试(未点击发表)"
+                )
+            submitted["sched"] = True
             await human_wait(page, 800)
 
         eff_draft = submit_mode["save_as_draft"]

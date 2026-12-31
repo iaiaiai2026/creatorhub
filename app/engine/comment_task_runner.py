@@ -202,6 +202,9 @@ class CommentTaskRunnerMixin:
                 ok, err = await post_ks_comment(
                     self.browser, identity, aweme_id, content,
                     reply_to_text=target_text if target_cid else "",
+                    reply_to_nick=target_nick if target_cid else "",
+                    on_submit=lambda: self._mark_write_submit(
+                        CommentTask, task_id),
                     headed=(True if native_mode
                             else self.cfg.engine.comment_browser_headed))
                 result = "ok" if ok else ""

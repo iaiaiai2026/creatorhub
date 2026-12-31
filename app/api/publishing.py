@@ -27,6 +27,7 @@ from app.platforms.rednote import weighted_truncate
 from app.platforms.twitter import validate_twitter_publish_files
 from app.platforms.youtube import validate_youtube_publish_files
 from app.services.task_rules import has_publish_session
+from app.engine.publish_jobs import PLATFORM_RESERVE_WINDOW_DAYS
 from app.progress_hub import progress_hub, run_in_io_pool
 from app.scheduling import utc_iso
 from app.services import login_sessions as login_sessions_service
@@ -296,8 +297,32 @@ def _publish_dict(t: PublishTask) -> dict:
         "next_allowed_at": utc_iso(t.next_allowed_at),
         "blocked_reason": t.blocked_reason,
         "blocked_signal": getattr(t, "blocked_signal", "") or "",
+        "rolling_register": (getattr(t, "blocked_signal", "") or "") == "rolling_register",
+        # 前端 pubIsRolling() 约定字段:窗口滚动进入日 = scheduled_at - 平台窗口天数。
+        # 登记入库时 blocked_at 即登记时刻;窗口滚动进来当天该任务由批量预约通道提交,
+        # 此后 rolling_in_at 消失(任务不再是 rolling_register 信号)。
+        # rolling_in_at 只在「登记入库且仍在窗口外」时透出:scheduled_at - 窗口天数为
+        # 滚动进入日。窗口滚动进来(任务被提交)或已过期后信号清除,前端徽章自动消失。
+        "rolling_in_at": _rolling_in_at(t),
+        # blocked_at 记录的是最近一次滚动登记时刻(窗口外时);窗口内提交后会被
+        # 清空/改标,因此 rolling_registered_at 仅在仍是 rolling_register 信号时透出。
+        "rolling_registered_at": (utc_iso(t.blocked_at)
+                                  if (getattr(t, "blocked_signal", "") or "") == "rolling_register"
+                                  else None),
         "created_at": utc_iso(t.created_at),
     }
+
+
+def _rolling_in_at(t: PublishTask):
+    """滚动登记任务进入平台预约窗口的时刻(UTC ISO);非滚动任务返回 None。"""
+    if (getattr(t, "blocked_signal", "") or "") != "rolling_register":
+        return None
+    window = PLATFORM_RESERVE_WINDOW_DAYS.get(str(t.platform or ""))
+    if window is None:
+        return utc_iso(t.blocked_at) if t.blocked_at else None
+    if t.scheduled_at is not None and t.scheduled_at_is_utc:
+        return utc_iso(t.scheduled_at - timedelta(days=window))
+    return utc_iso(t.blocked_at) if t.blocked_at else None
 
 
 @router.get("/api/publish/{tid}/cover")
@@ -623,7 +648,10 @@ async def update_publish(tid: int, body: PublishUpdate):
             raise HTTPException(404)
         if body.retry_failed and t.status != "failed":
             raise HTTPException(409, "任务状态已变化，请刷新后再处理")
-        if t.status not in ("draft", "pending", "failed", "canceled"):
+        # uncertain 任务须显式 keep_draft=false 才可编辑——那是「重新入队」语义:
+        # candidate.status 变回 pending,排期一并恢复(预约失败退本地队列用)。
+        requeue = t.status == "uncertain" and body.keep_draft is False
+        if t.status not in ("draft", "pending", "failed", "canceled") and not requeue:
             raise HTTPException(400, f"任务状态为 {t.status},不可编辑")
         candidate = _prepare_saved_publish(s, t, body)
         # 只写回本次实际编辑的字段，保留来源、旧文案和未展示的权限设置。

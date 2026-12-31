@@ -335,15 +335,166 @@ class PublishJobMixin:
             return False
         if str(getattr(row, "publish_action", "publish") or "publish").strip().lower() != "publish":
             return False
-        if row.next_allowed_at and row.next_allowed_at > now:
+        return True
+
+    @staticmethod
+    def _batch_reserve_eligible(row, now: datetime) -> bool:
+        """批量预约通道资格:预约窗口内的 pending publish 任务,
+        不要求登录态(登录态在批量提交时逐账号核验),不要求窗口内已到点。"""
+        window = PLATFORM_RESERVE_WINDOW_DAYS.get(str(row.platform or ""))
+        if window is None:
+            return False
+        if not row.scheduled_at or not row.scheduled_at_is_utc:
+            return False
+        if row.scheduled_at <= now:
+            return False
+        if row.scheduled_at - now > timedelta(days=window):
+            return False
+        if str(getattr(row, "publish_action", "publish") or "publish").strip().lower() != "publish":
             return False
         return True
+
+    @staticmethod
+    def _find_duplicate_publish(s, row) -> Optional[int]:
+        """同一作品不重复发布:
+        1) 跨平台重复:同一来源作品(source_content_id)已存在活跃/完成发布任务;
+        2) sched_fallback 重入队查重:同平台同排期已有任务(含本条)时,
+           本条 id 最大则视为最新副本,其余是重复入队。"""
+        if row is None:
+            return None
+        if row.source_content_id is not None:
+            dup = s.exec(
+                select(PublishTask)
+                .where(PublishTask.source_content_id == row.source_content_id)
+                .where(PublishTask.source_platform == (row.source_platform or ""))
+                .where(PublishTask.status.in_(  # type: ignore[union-attr]
+                    ("pending", "publishing", "platform_reserved", "done")))
+                .order_by(PublishTask.id.asc())
+            ).first()
+            if dup is not None and dup.id != row.id:
+                return dup.id
+        if row.scheduled_at is not None and row.scheduled_at_is_utc:
+            siblings = s.exec(
+                select(PublishTask)
+                .where(PublishTask.platform == row.platform)
+                .where(PublishTask.scheduled_at == row.scheduled_at)
+                .where(PublishTask.scheduled_at_is_utc == True)  # noqa: E712
+                .where(PublishTask.status.in_(  # type: ignore[union-attr]
+                    ("pending", "publishing", "platform_reserved")))
+                .order_by(PublishTask.id.asc())
+            ).all()
+            # 同平台同排期多条:保留最早入队的一条(先到先得),其余是
+            # sched_fallback 重入队/手动重复提交产生的副本。
+            if len(siblings) > 1 and siblings[0].id != row.id:
+                return siblings[0].id
+        return None
+
+    async def _reserve_batch(self) -> int:
+        """批量预约通道:登录态有效的账号,把预约窗口内的 pending 任务
+        一次最多取 10 条成批提交平台定时控件,不再逐个 drain。
+        返回本轮成功提交(预约成功或退回本地队列)的条数。"""
+        now = datetime.utcnow()
+        candidates: list[tuple[int, int | None]] = []
+        seen_ids: set[int] = set()
+        with get_session() as s:
+            rows = s.exec(
+                select(PublishTask)
+                .where(PublishTask.status == "pending")
+                .order_by(PublishTask.id.asc())
+            ).all()
+            for row in rows:
+                if row.id in seen_ids:
+                    continue
+                if not self._batch_reserve_eligible(row, now):
+                    continue
+                if not row.account_id:
+                    continue
+                acc = s.get(DouyinAccount, row.account_id)
+                if acc is None or acc.status != "active" or not has_publish_session(acc):
+                    continue
+                if self._find_duplicate_publish(s, row) is not None:
+                    # 重复入队(跨平台已有同作品 / sched_fallback 重入队):
+                    # 取消本条,保留最早/最新的那一条,不再重复提交平台。
+                    row.status = "canceled"
+                    row.error = "同一作品已有一条待发布任务，自动取消重复入队"
+                    s.add(row)
+                    s.commit()
+                    continue
+                seen_ids.add(row.id)
+                candidates.append((row.id, row.account_id))
+        if not candidates:
+            return 0
+        # 成批提交:同一轮巡检内最多取 10 条(每账号最多 2 条防单号独占),
+        # 不再逐条 drain;排产按账号交错(round-robin)避免连续占同一账号。
+        per_account: dict[object, int] = {}
+        batch: list[tuple[int, int | None]] = []
+        for entry in candidates:
+            if per_account.get(entry[1], 0) >= 2:
+                continue
+            per_account[entry[1]] = per_account.get(entry[1], 0) + 1
+            batch.append(entry)
+            if len(batch) >= 10:
+                break
+        ordered = _round_robin_by_account(batch)
+        submitted = 0
+        for tid, _acc in ordered:
+            if not getattr(self, "_running", True):
+                break
+            try:
+                result = await self.publish_task(tid, scheduled=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("批量预约通道提交任务 #%s 异常", tid)
+                continue
+            if result.get("ok") or result.get("deferred"):
+                submitted += 1
+            else:
+                log.warning("批量预约通道任务 #%s 未提交: %s", tid, result.get("error") or "")
+        if submitted:
+            log.info("批量预约通道本轮成批提交 %s 条(上限 %s)", submitted, len(ordered))
+        return submitted
+
+    def _register_rolling_publishes(self, s, *, now: datetime) -> int:
+        """滚动登记:把平台预约窗口之外的 pending 预约任务登记入库,
+        打 rolling_register 信号与说明,让本地平台看到这批「待滚动登记」任务;
+        窗口滚动进来(进入 PLATFORM_RESERVE_WINDOW_DAYS)后由批量预约通道
+        成批提交平台定时控件。返回本轮登记条数。"""
+        registered = 0
+        rows = s.exec(
+            select(PublishTask)
+            .where(PublishTask.status == "pending")
+            .order_by(PublishTask.id.asc())
+        ).all()
+        for row in rows:
+            if row.scheduled_at is None or not row.scheduled_at_is_utc:
+                continue
+            window = PLATFORM_RESERVE_WINDOW_DAYS.get(str(row.platform or ""))
+            if window is None:
+                continue
+            if row.scheduled_at - now <= timedelta(days=window):
+                continue  # 已在平台预约窗口内(或已过期),走正常通道
+            reason = ("预约窗口外待滚动登记：平台定时控件只接受最近 %s 天，"
+                      "窗口滚动进入后自动成批提交" % window)
+            if row.blocked_signal == "rolling_register" and row.blocked_reason == reason:
+                continue
+            row.blocked_signal = "rolling_register"
+            row.blocked_reason = reason
+            row.blocked_operation = OperationKind.PUBLISH.value
+            row.blocked_at = now
+            s.add(row)
+            registered += 1
+        if registered:
+            s.commit()
+        return registered
 
     async def _process_publish(self):
         worker = getattr(self, "_publish_worker_task", None)
         if worker is not None and not worker.done():
             return
         due: list[tuple[int, int | None]] = []
+        reserve_ids: list[tuple[int, int | None]] = []
+        rolling = 0
         now = datetime.utcnow()
         with get_session() as s:
             tasks = s.exec(
@@ -361,9 +512,30 @@ class PublishJobMixin:
                     due.append((t.id, t.account_id))
                 elif self._reserve_eligible(t, now):
                     # 预约窗口内:立即提交平台定时发布,不再等本地闹钟
-                    due.append((t.id, t.account_id))
+                    reserve_ids.append((t.id, t.account_id))
+                else:
+                    # 滚动登记:窗口外的预约任务登记入库,窗口滚动进来再提交
+                    rolling += 1
             s.commit()
+        if rolling:
+            with get_session() as s:
+                self._register_rolling_publishes(s, now=now)
         if not due:
+            if not reserve_ids:
+                return
+            # 没有到点任务,只有预约窗口内任务:走批量预约通道
+            task = asyncio.create_task(self._reserve_batch())
+            self._publish_worker_task = task
+
+            def _done_batch(completed: asyncio.Task) -> None:
+                if getattr(self, "_publish_worker_task", None) is completed:
+                    self._publish_worker_task = None
+                try:
+                    completed.exception()
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+            task.add_done_callback(_done_batch)
             return
         ordered_ids = [tid for tid, _ in _round_robin_by_account(due)]
         task = asyncio.create_task(self._drain_due_publishes(ordered_ids))
@@ -532,7 +704,10 @@ class PublishJobMixin:
                 return {"ok": False, "error": f"任务状态为 {t.status}"}
             if t.scheduled_at and not t.scheduled_at_is_utc:
                 return {"ok": False, "error": "请先编辑并确认预约时区，再执行发布"}
-            deferred = self._task_deferral(t)
+            # 预约任务(带排期)不受本地风控排队间隔影响,直接执行
+            skip_risk_gap = (self._reserve_eligible(t, datetime.utcnow())
+                             or t.scheduled_at is not None)
+            deferred = None if skip_risk_gap else self._task_deferral(t)
             if deferred:
                 return deferred
             acc = s.get(DouyinAccount, t.account_id) if t.account_id else None
@@ -550,6 +725,16 @@ class PublishJobMixin:
                 self._defer_row(t, "账号登录态已失效，等待重新登录", fallback_seconds=900)
                 s.add(t); s.commit()
                 return {"ok": False, "error": "account_invalid"}
+            # 批量预约通道去重:同一作品/同排期重复入队的任务在提交平台前
+            # 直接取消(保留最早一条),不重复占用平台定时控件。
+            with get_session() as ds:
+                dup_id = self._find_duplicate_publish(ds, t)
+            if dup_id is not None:
+                t.status = "canceled"
+                t.error = "同一作品已有一条待发布任务，自动取消重复入队"
+                s.add(t); s.commit()
+                return {"ok": False, "canceled": True,
+                        "duplicate_of": dup_id, "error": t.error}
             if self._proxy_bad(acc):
                 self._defer_row(t, "账号代理当前不可用", fallback_seconds=300)
                 s.add(t); s.commit()
@@ -597,8 +782,12 @@ class PublishJobMixin:
                 self._defer_row(t, "当前处于非活跃时段，发布任务已保留在队列")
                 s.add(t); s.commit()
                 return {"ok": False, "error": t.error}
+            # 预约任务(带排期)跳过本地风控间隔:平台定时控件会兜住节奏,
+            # 预约连发不触发平台风控;本地排队反而拖到账号掉登录。
+            reserve_eligible = self._reserve_eligible(t, datetime.utcnow())
+            skip_risk_gap = reserve_eligible or t.scheduled_at is not None
             decision = self.risk.preflight(t.account_id, OperationKind.PUBLISH)
-            if not decision.allowed:
+            if not decision.allowed and not skip_risk_gap:
                 self._defer_row(t, decision.reason, decision.next_allowed_at,
                                 signal=decision.signal)
                 s.add(t); s.commit()
@@ -635,13 +824,16 @@ class PublishJobMixin:
             # 平台到点自动发;控件驱动失败则平台侧自行回退立即发布。
             platform_schedule_at = (
                 t.scheduled_at
-                if self._reserve_eligible(t, datetime.utcnow())
-                and not save_to_platform_draft
+                if reserve_eligible and not save_to_platform_draft
                 else None
             )
             t.status = "publishing"; t.error = ""
             self._clear_row_block(t)
             s.add(t); s.commit()
+            # 滚动登记入库:窗口外的 pending 预约任务登记入库并透出给本地平台
+            # (rolling_register 信号 + blocked_reason 可见),9 日后窗口滚动进来
+            # 再由批量预约通道成批提交平台定时控件。
+            self._register_rolling_publishes(s, now=datetime.utcnow())
             pub_title = t.title or (t.desc or "")[:40] or f"发布任务 #{task_id}"
             pub_acc_id = t.account_id
         self._emit_publish_progress(
@@ -903,6 +1095,10 @@ class PublishJobMixin:
         failure = None
         uncertain = (not ok and isinstance(err, str)
                      and err.startswith("write_uncertain:"))
+        # 平台定时控件失败:退回本地预约队列,保留 scheduled_at 等重试
+        # (不是发布失败,不计风控;见 kuaishou publish.py sched_fallback)。
+        sched_fallback = (not ok and isinstance(err, str)
+                          and err.startswith("sched_fallback:"))
         if not ok:
             with get_session() as s:
                 task = s.get(PublishTask, task_id)
@@ -913,7 +1109,7 @@ class PublishJobMixin:
             uncertain = uncertain or submitted
             if uncertain and not str(err or "").startswith("write_uncertain:"):
                 err = f"write_uncertain:发布已提交，结果需到平台核对；{err}"
-            if account_id and not uncertain:
+            if account_id and not uncertain and not sched_fallback:
                 failure = self.risk.record_failure(
                     account_id, OperationKind.PUBLISH, platform_error)
         is_platform_draft = False
@@ -940,6 +1136,11 @@ class PublishJobMixin:
                     t.status = "uncertain"
                     t.scheduled_at = None
                     t.done_at = None
+                elif sched_fallback and t.scheduled_at is not None:
+                    # 定时控件失败:退回本地预约队列(保留排期),2h 后重试;
+                    # 控件失败多为引导层遮挡等瞬时态,不应直接发布。
+                    self._defer_row(t, err, datetime.utcnow() + timedelta(hours=2),
+                                    signal="sched_fallback")
                 elif failure and failure.controlled and failure.category in {
                         RiskCategory.RISK, RiskCategory.NETWORK, RiskCategory.AUTH}:
                     self._defer_row(t, err, failure.next_allowed_at,
@@ -989,7 +1190,7 @@ class PublishJobMixin:
         final_hub_status = (
             "completed" if ok
             else "waiting_user" if uncertain
-            else "blocked" if (failure and failure.controlled and failure.category in {RiskCategory.RISK, RiskCategory.NETWORK, RiskCategory.AUTH})
+            else "blocked" if (sched_fallback or (failure and failure.controlled and failure.category in {RiskCategory.RISK, RiskCategory.NETWORK, RiskCategory.AUTH}))
             else "failed"
         )
         ok_stage = ("平台已预约" if reserved
@@ -998,7 +1199,7 @@ class PublishJobMixin:
         self._emit_publish_progress(
             task_id,
             status=final_hub_status,
-            stage=(ok_stage if ok else "结果待人工核对" if uncertain else "风控延后，等待重试" if final_hub_status == "blocked" else fail_stage),
+            stage=(ok_stage if ok else "结果待人工核对" if uncertain else "平台定时失败，退回本地队列" if sched_fallback else "风控延后，等待重试" if final_hub_status == "blocked" else fail_stage),
             platform=platform,
             account_id=account_id,
             error="" if ok else err[:400],
